@@ -8,6 +8,10 @@
 #include <memory>
 #include <string_view>
 
+namespace wyrm::audio {
+class AudioDevice;
+}
+
 namespace bitling::daemon {
 struct Frame;
 }
@@ -39,9 +43,11 @@ public:
     // in Wyrm world units and anchors the short procedural effect at the pad.
     void sizzleAtWyrmPosition(glm::vec3 position);
 
-    // Device output is opt-in. Tests and headless clients use the same mixer
-    // through renderStereo48k() without opening a host audio device.
+    // Device output is opt-in; the Wyrm host device is created only here.
+    // Tests and headless clients can inject a headless Wyrm device.
     void startDevice();
+    // Device injection keeps integration tests isolated from host audio.
+    void startDevice(wyrm::audio::AudioDevice& device);
     void stopDevice() noexcept;
     [[nodiscard]] SpatialAudioMixer& mixer() noexcept;
     [[nodiscard]] const SpatialAudioMixer& mixer() const noexcept;

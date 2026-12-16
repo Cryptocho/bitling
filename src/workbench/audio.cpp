@@ -1,6 +1,6 @@
 #include "audio.hpp"
 
-#include <miniaudio.h>
+#include <wyrm/audio.hpp>
 
 #include <glm/geometric.hpp>
 
@@ -11,7 +11,6 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <vector>
 
@@ -38,26 +37,15 @@ static_assert((SpatialAudioMixer::ringCapacitySamples &
     return std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
 }
 
-[[nodiscard]] std::string deviceError(const char* operation, ma_result result) {
-    return std::string("miniaudio ") + operation + " failed: " +
-           ma_result_description(result);
-}
-
-void audioCallback(ma_device* device, void* output, const void*,
-                   ma_uint32 frameCount) noexcept {
-    if (device == nullptr || output == nullptr || device->pUserData == nullptr) {
-        return;
-    }
-    auto* mixer = static_cast<SpatialAudioMixer*>(device->pUserData);
-    mixer->renderStereo48k(
-        std::span(static_cast<float*>(output),
-                  static_cast<std::size_t>(frameCount) * 2));
-}
-
 } // namespace
 
 struct SpatialAudioMixer::Impl final {
     enum class SlotState : std::uint8_t { Free, Reserved, Active, Retiring };
+    static constexpr std::size_t outputCapacityFrames =
+        SpatialAudioMixer::ringCapacitySamples * 2;
+    // Do not accumulate more deferred output than one source ring can hold.
+    static constexpr std::size_t outputChunkFrames =
+        SpatialAudioMixer::ringCapacitySamples / 2;
 
     struct Source final {
         std::array<float, ringCapacitySamples> samples{};
@@ -243,9 +231,49 @@ struct SpatialAudioMixer::Impl final {
     std::atomic<float> upY{1.0f};
     std::atomic<float> upZ{0.0f};
 
-    ma_device device{};
-    bool deviceInitialized = false;
-    std::atomic<bool> deviceRunning{false};
+    std::unique_ptr<wyrm::audio::AudioDevice> ownedDevice;
+    std::unique_ptr<wyrm::audio::AudioStream> outputStream;
+    std::vector<float> pendingOutput;
+    std::size_t pendingOutputOffset = 0;
+    std::uint64_t pendingDeviceFrames = 0;
+
+    void queueDeviceFrames(std::uint64_t frames) noexcept {
+        constexpr std::uint64_t maxFrames = outputChunkFrames;
+        pendingDeviceFrames =
+            frames >= maxFrames - pendingDeviceFrames
+                ? maxFrames
+                : pendingDeviceFrames + frames;
+    }
+
+    [[nodiscard]] bool flushOutput() {
+        if (!outputStream || pendingOutputOffset == pendingOutput.size()) {
+            return true;
+        }
+        const std::size_t acceptedFrames = outputStream->write(
+            std::span<const float>(pendingOutput).subspan(pendingOutputOffset));
+        pendingOutputOffset += acceptedFrames * 2;
+        if (pendingOutputOffset == pendingOutput.size()) {
+            pendingOutput.clear();
+            pendingOutputOffset = 0;
+            return true;
+        }
+        return false;
+    }
+
+    void discardBufferedOutput() noexcept {
+        pendingOutput.clear();
+        pendingOutputOffset = 0;
+        pendingDeviceFrames = 0;
+        while (renderReaders.load(std::memory_order_seq_cst) != 0) {
+            std::this_thread::yield();
+        }
+        for (std::size_t i = 0; i < capacity; ++i) {
+            Source& source = sources[i];
+            const std::uint64_t write =
+                source.writePosition.load(std::memory_order_acquire);
+            source.readPosition.store(write, std::memory_order_release);
+        }
+    }
 };
 
 SpatialAudioMixer::SpatialAudioMixer(std::size_t maxEmitters)
@@ -454,47 +482,66 @@ SpatialAudioMixer::stats(AudioEmitterId emitter) const noexcept {
             source->overrunSamples.load(std::memory_order_relaxed)};
 }
 
-void SpatialAudioMixer::startDevice() {
-    if (impl_->deviceRunning.load(std::memory_order_acquire)) {
-        return;
+std::uint64_t SpatialAudioMixer::pumpDevice(std::uint64_t frames) {
+    impl_->queueDeviceFrames(frames);
+    if (!impl_->outputStream || !impl_->flushOutput() ||
+        impl_->pendingDeviceFrames == 0) {
+        return 0;
     }
-    ma_device_config config =
-        ma_device_config_init(ma_device_type_playback);
-    config.playback.format = ma_format_f32;
-    config.playback.channels = 2;
-    config.sampleRate = sampleRate;
-    config.periodSizeInFrames = 256;
-    config.dataCallback = audioCallback;
-    config.pUserData = this;
 
-    ma_result result = ma_device_init(nullptr, &config, &impl_->device);
-    if (result != MA_SUCCESS) {
-        throw std::runtime_error(deviceError("device initialization", result));
-    }
-    impl_->deviceInitialized = true;
+    const std::size_t chunkFrames =
+        static_cast<std::size_t>(impl_->pendingDeviceFrames);
+    impl_->pendingDeviceFrames = 0;
+    impl_->pendingOutput.resize(chunkFrames * 2);
+    renderStereo48k(impl_->pendingOutput);
+    (void)impl_->flushOutput();
+    return chunkFrames;
+}
 
-    result = ma_device_start(&impl_->device);
-    if (result != MA_SUCCESS) {
-        ma_device_uninit(&impl_->device);
-        impl_->deviceInitialized = false;
-        throw std::runtime_error(deviceError("device start", result));
+std::uint64_t SpatialAudioMixer::startDevice() {
+    if (impl_->outputStream) {
+        return 0;
     }
-    impl_->deviceRunning.store(true, std::memory_order_release);
+    auto device = std::make_unique<wyrm::audio::AudioDevice>(
+        wyrm::audio::AudioDeviceConfig{.allowHeadlessFallback = false});
+    std::uint64_t renderedFrames = 0;
+    try {
+        renderedFrames = startDevice(*device);
+    } catch (...) {
+        stopDevice();
+        throw;
+    }
+    impl_->ownedDevice = std::move(device);
+    return renderedFrames;
+}
+
+std::uint64_t SpatialAudioMixer::startDevice(
+    wyrm::audio::AudioDevice& device) {
+    if (impl_->outputStream) {
+        return 0;
+    }
+    impl_->outputStream = std::make_unique<wyrm::audio::AudioStream>(
+        device, sampleRate, 2,
+        static_cast<std::uint32_t>(Impl::outputCapacityFrames));
+    try {
+        return pumpDevice(0);
+    } catch (...) {
+        impl_->outputStream.reset();
+        throw;
+    }
 }
 
 void SpatialAudioMixer::stopDevice() noexcept {
-    if (impl_ == nullptr || !impl_->deviceInitialized) {
+    if (!impl_) {
         return;
     }
-    if (impl_->deviceRunning.exchange(false, std::memory_order_acq_rel)) {
-        (void)ma_device_stop(&impl_->device);
-    }
-    ma_device_uninit(&impl_->device);
-    impl_->deviceInitialized = false;
+    impl_->outputStream.reset();
+    impl_->ownedDevice.reset();
+    impl_->discardBufferedOutput();
 }
 
 bool SpatialAudioMixer::isDeviceRunning() const noexcept {
-    return impl_->deviceRunning.load(std::memory_order_acquire);
+    return impl_->outputStream && impl_->outputStream->isPlaying();
 }
 
 } // namespace bitling::workbench

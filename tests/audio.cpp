@@ -4,6 +4,8 @@
 #include "workbench/audio.hpp"
 #include "workbench/soundscape.hpp"
 
+#include <wyrm/audio.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -600,6 +602,107 @@ void testSoundscapeFromFrameCapture() {
             "overlapping procedural solder sizzles lost their event anchors");
 }
 
+void testWyrmHeadlessOutputAndPartialWrites() {
+    wyrm::audio::AudioDevice audio({.headless = true});
+    Soundscape soundscape(3);
+    soundscape.startDevice(audio);
+    require(soundscape.mixer().isDeviceRunning(),
+            "Wyrm headless AudioStream did not start");
+
+    const bitling::sim::Vec3 position{0.0f, 0.0f, -0.1f};
+    const glm::vec3 listener{0.0f, 0.0f, 0.0f};
+    const std::vector<float> tone = makeTone(4096, 440.0f);
+    for (std::uint64_t firstSample = 0; firstSample < 4 * tone.size();
+         firstSample += tone.size()) {
+        soundscape.update(
+            makeAudioFrame("live", position, firstSample, tone), listener);
+    }
+
+    // Four blocks fill the 8192-frame Wyrm ring. Draining 1024 frames leaves
+    // room for only half of the fifth mixed block.
+    audio.update(1024.0 / SpatialAudioMixer::sampleRate);
+    soundscape.update(
+        makeAudioFrame("live", position, 4 * tone.size(), tone), listener);
+
+    const AudioEmitterId stalledEmitter = createEmitter(soundscape.mixer());
+    const auto stalledBefore = soundscape.mixer().stats(stalledEmitter);
+    const std::array<float, 2> firstFreshSamples{0.5f, 0.5f};
+    soundscape.update(
+        makeAudioFrame("live", position, 5 * tone.size(),
+                       firstFreshSamples),
+        listener);
+    require(soundscape.mixer().stats(stalledEmitter).underrunSamples ==
+                stalledBefore.underrunSamples,
+            "mixer consumed source frames while a partial Wyrm write was blocked");
+
+    // Freeing the stream ring lets Bitling flush the retained tail and resume
+    // rendering source frames in sample-index order.
+    audio.update(8192.0 / SpatialAudioMixer::sampleRate);
+    const std::array<float, 2> secondFreshSamples{0.6f, 0.6f};
+    soundscape.update(
+        makeAudioFrame("live", position, 5 * tone.size() + 2,
+                       secondFreshSamples),
+        listener);
+    require(soundscape.mixer().stats(stalledEmitter).underrunSamples ==
+                stalledBefore.underrunSamples + 4,
+            "mixer did not resume queued frames after Wyrm ring space became available");
+
+    const AudioEmitterId bufferedEmitter = createEmitter(soundscape.mixer());
+    const std::array<float, 2> bufferedSamples{0.8f, 0.8f};
+    require(soundscape.mixer().pushPcm96k(bufferedEmitter, bufferedSamples) ==
+                bufferedSamples.size(),
+            "test source did not queue samples before device stop");
+    soundscape.stopDevice();
+    require(!soundscape.mixer().isDeviceRunning(),
+            "stopped Wyrm AudioStream remained active");
+    audio.update(0.01);
+
+    soundscape.startDevice(audio);
+    require(soundscape.mixer().isDeviceRunning(),
+            "Wyrm AudioStream did not restart after stop");
+    const std::array<float, 2> freshSamples{0.5f, 0.5f};
+    soundscape.update(
+        makeAudioFrame("live", position, 5 * tone.size() + 4,
+                       freshSamples),
+        listener);
+    require(soundscape.mixer().stats(bufferedEmitter).underrunSamples == 2,
+            "stop/restart replayed queued or stale device output");
+    audio.update(1.0 / SpatialAudioMixer::sampleRate);
+
+    soundscape.stopDevice();
+    require(!soundscape.mixer().isDeviceRunning(),
+            "restarted Wyrm AudioStream remained active after stop");
+}
+
+void testSizzlePlaysWhileGuestClockIsFrozen() {
+    wyrm::audio::AudioDevice audio({.headless = true});
+    Soundscape soundscape(1);
+    soundscape.startDevice(audio);
+    const AudioEmitterId probeEmitter = createEmitter(soundscape.mixer());
+    const glm::vec3 listener{0.0f, 0.0f, 0.0f};
+
+    bitling::daemon::Frame frame;
+    soundscape.update(frame, listener);
+    soundscape.sizzleAtWyrmPosition({1.0f, 0.0f, 0.0f});
+
+    frame.sampleIndex = 800; // 400 output frames of guest time.
+    soundscape.update(frame, listener);
+    require(soundscape.mixer().stats(probeEmitter).underrunSamples == 800,
+            "guest-time pump did not consume only the current sample interval");
+
+    soundscape.update(frame, listener); // Guest clock is now frozen.
+    require(soundscape.mixer().stats(probeEmitter).underrunSamples == 2400,
+            "local sizzle tail did not play after guest sample time stopped");
+    soundscape.update(frame, listener);
+    require(soundscape.mixer().stats(probeEmitter).underrunSamples == 2400,
+            "frozen guest polls pumped silence or replayed a completed sizzle");
+
+    audio.update(1200.0 / SpatialAudioMixer::sampleRate);
+    soundscape.stopDevice();
+    require(!soundscape.mixer().isDeviceRunning(),
+            "stopped frozen-clock SFX stream remained active");
+}
+
 } // namespace
 
 int main() {
@@ -614,6 +717,8 @@ int main() {
         testTransientBlocksOverlapAndDroppedDuration();
         testSoundscapeSourceChurnAndCapacity();
         testSoundscapeFromFrameCapture();
+        testWyrmHeadlessOutputAndPartialWrites();
+        testSizzlePlaysWhileGuestClockIsFrozen();
     } catch (const std::exception& error) {
         std::cerr << "audio test failed: " << error.what() << '\n';
         return 1;

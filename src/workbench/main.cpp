@@ -5,9 +5,6 @@
 #include "toolbar.hpp"
 #include "workbench.hpp"
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
-
 #include <wyrm/imgui.hpp>
 #include <wyrm/platform/desktop.hpp>
 #include <wyrm/render2d.hpp>
@@ -137,14 +134,14 @@ Options parseOptions(int argc, char** argv) {
 
 const char* toolName(Tool tool) {
     switch (tool) {
-    case Tool::Hand: return "Hand";
-    case Tool::Place: return "Place";
-    case Tool::Iron: return "Iron";
-    case Tool::Wick: return "Wick";
-    case Tool::Wire: return "Wire";
-    case Tool::Probe: return "Probe";
+    case Tool::Hand: return "移动";
+    case Tool::Place: return "放置";
+    case Tool::Iron: return "烙铁";
+    case Tool::Wick: return "吸锡";
+    case Tool::Wire: return "跳线";
+    case Tool::Probe: return "探针";
     }
-    return "Hand";
+    return "移动";
 }
 
 const sim::Board* findBoard(const sim::Layout& layout, std::string_view id) {
@@ -197,7 +194,8 @@ const sim::Part* findPart(const sim::Layout& layout, std::string_view id) {
     return found == layout.parts.end() ? nullptr : &*found;
 }
 
-std::string boardDisplayName(const sim::Layout& layout, std::string_view id) {
+std::string boardDisplayName(const sim::Layout& layout, std::string_view id,
+                             bool chinese = false) {
     if (const sim::Board* board = findBoard(layout, id)) {
         if (board->substrateAsset == "perfboard_36x24") {
             const char* chip = board->chip == bitling::Chip::M0 ? "M0"
@@ -205,12 +203,12 @@ std::string boardDisplayName(const sim::Layout& layout, std::string_view id) {
             return std::string("36×24 洞洞板 · ") + chip;
         }
         if (board->id == "m0") return "M0";
-        if (board->id == "dsp1") return "Portable scope";
-        if (board->id == "synth") return "Synth";
-        if (board->id == "pet") return "Pet";
-        if (board->id == "radio") return "Radio";
-        if (board->id == "terminal") return "Terminal";
-        if (board->id == "motherboard") return "Motherboard";
+        if (board->id == "dsp1") return chinese ? "便携示波器" : "Portable scope";
+        if (board->id == "synth") return chinese ? "合成器" : "Synth";
+        if (board->id == "pet") return chinese ? "电子宠物" : "Pet";
+        if (board->id == "radio") return chinese ? "收音机" : "Radio";
+        if (board->id == "terminal") return chinese ? "终端" : "Terminal";
+        if (board->id == "motherboard") return chinese ? "主板" : "Motherboard";
         return board->id;
     }
     return std::string(id);
@@ -229,13 +227,14 @@ std::string audioDisplayName(const sim::Layout& layout, std::string_view sourceI
 std::string boardSummary(const daemon::Frame& frame, const sim::Layout& layout,
                          std::string_view id) {
     const auto board = std::ranges::find(frame.boards, id, &bitling::BoardSnapshot::id);
-    if (board == frame.boards.end()) return boardDisplayName(layout, id) + " — no snapshot";
+    if (board == frame.boards.end()) return boardDisplayName(layout, id, true) + " — 暂无快照";
     std::ostringstream text;
-    text << boardDisplayName(layout, id) << (board->powered ? " ON" : " OFF")
-         << (board->halted ? " HALTED" : "") << "  cycle " << board->cycles
-         << "  PC 0x" << std::hex << board->pc << std::dec;
-    if (board->cpu_fault) text << "  trap 0x" << std::hex << *board->cpu_fault << std::dec;
-    if (board->electrical_fault) text << "  SHORT";
+    text << boardDisplayName(layout, id, true)
+         << (board->powered ? " 通电" : " 断电")
+         << (board->halted ? " 已暂停" : "") << "  周期 " << board->cycles
+         << "  程序计数器 0x" << std::hex << board->pc << std::dec;
+    if (board->cpu_fault) text << "  故障码 0x" << std::hex << *board->cpu_fault << std::dec;
+    if (board->electrical_fault) text << "  短路";
     return text.str();
 }
 
@@ -267,7 +266,7 @@ void drawInspector(wyrm::imgui::Overlay& inspector, const daemon::Frame& frame,
         (void)inspector.beginWindow("检查器  [I 隐藏]");
         inspector.text(connected ? "仿真已连接" : "仿真断开 — 显示上一帧");
         inspector.text(std::string("工具 ") + toolName(state.tool) + " | 板 " +
-                       boardDisplayName(state.layout, state.selectedBoard));
+                       boardDisplayName(state.layout, state.selectedBoard, true));
         for (const auto& board : frame.boards) {
             inspector.text(boardSummary(frame, state.layout, board.id));
         }
@@ -275,20 +274,20 @@ void drawInspector(wyrm::imgui::Overlay& inspector, const daemon::Frame& frame,
         for (const auto& part : frame.parts) {
             if (part.led) {
                 std::ostringstream row;
-                row << part.id << (part.led->lit ? " ON " : " off ")
+                row << part.id << (part.led->lit ? " 亮 " : " 灭 ")
                     << part.led->current_ma << " mA";
                 inspector.text(row.str());
             }
             if (part.display) {
-                inspector.text(part.id + " frames " + std::to_string(part.display->frame_count));
+                inspector.text(part.id + " 显示帧数 " + std::to_string(part.display->frame_count));
             }
             if (part.panel) {
-                inspector.text(part.id + " " + std::to_string(part.panel->width) + "x" +
-                               std::to_string(part.panel->height) + " frames " +
+                inspector.text(part.id + " 面板 " + std::to_string(part.panel->width) + "×" +
+                               std::to_string(part.panel->height) + " 像素，帧数 " +
                                std::to_string(part.panel->frame_count));
             }
             if (part.knob) {
-                inspector.text(part.id + " knob " + std::to_string(part.knob->position) +
+                inspector.text(part.id + " 电位器 " + std::to_string(part.knob->position) +
                                "  " + std::to_string(part.knob->voltage) + " V");
             }
             if (part.normalizedValue &&
@@ -304,12 +303,12 @@ void drawInspector(wyrm::imgui::Overlay& inspector, const daemon::Frame& frame,
                                     const bitling::PinSnapshot& value) {
                     std::ostringstream row;
                     row << name << ' ';
-                    if (value.floating) row << "Hi-Z";
+                    if (value.floating) row << "高阻";
                     else row << std::fixed << std::setprecision(2) << value.voltage << " V";
                     if (value.fault) row << " 故障";
                     return row.str();
                 };
-                inspector.text(part.id + " 稳压器  " +
+                inspector.text(part.id + " 稳压器输出  " +
                                pin("5V", part.regulator->five_volt) + " | " +
                                pin("3V3", part.regulator->three_volt3));
             }
@@ -337,12 +336,12 @@ void drawInspector(wyrm::imgui::Overlay& inspector, const daemon::Frame& frame,
                 inspector.text(part.id + " 频道 " + layoutPart->channelId);
             }
             if (part.button) {
-                inspector.text(part.id + (part.button->pressed ? " held" : " released"));
+                inspector.text(part.id + (part.button->pressed ? " 已按下" : " 已松开"));
             }
         }
         inspector.text("布局版本 " + std::to_string(frame.layoutRevision) +
                        " | 连接 " + std::to_string(state.layout.connections.size()));
-        inspector.text(audioEnabled ? "音频输出已启用" : "音频输出已关闭");
+        inspector.text(audioEnabled ? "音频输出：已启用" : "音频输出：已关闭");
         if (!state.notice.empty()) inspector.text(state.notice);
         inspector.endWindow();
     }
@@ -524,11 +523,14 @@ int main(int argc, char** argv) try {
     wyrm::platform::Desktop desktop(desktopConfig);
     wyrm::render3d::Renderer renderer(desktop.device());
 
-    wyrm::imgui::Overlay inspector(desktop.device());
+    auto& window = desktop.window();
+    Toolbar toolbar(desktop.device(), options.font,
+                    [&window] { return window.clipboardText(); },
+                    [&window](std::string_view text) { window.setClipboardText(text); });
+    auto inspector = toolbar.chineseFontPath()
+        ? std::make_unique<wyrm::imgui::Overlay>(desktop.device(), *toolbar.chineseFontPath())
+        : std::make_unique<wyrm::imgui::Overlay>(desktop.device());
     wyrm::render2d::SpriteBatch sprites(desktop.device());
-    Toolbar toolbar(desktop.device(), options.font, [] {
-        return glfwGetClipboardString(nullptr);
-    });
     SceneView scene(renderer, options.componentDir);
     WorkbenchInput controls;
     wyrm::core::InputState input;
@@ -602,7 +604,9 @@ int main(int argc, char** argv) try {
     while (desktop.nextFrame(input)) {
         const auto extent = desktop.window().framebufferExtent();
         if (extent.empty()) continue;
-        inspector.processInput(input);
+        inspector->processInput(input);
+        const bool inspectorPointerCaptured = inspector->capturesMouse();
+        const bool inspectorKeyboardCaptured = inspector->capturesKeyboard();
         const auto frameStart = Clock::now();
         float dt = std::chrono::duration<float>(frameStart - previousFrameStart).count();
         previousFrameStart = frameStart;
@@ -655,8 +659,11 @@ int main(int argc, char** argv) try {
         };
         const ToolbarResult toolbarResult = toolbar.update(
             input, extent, std::max(dt, 1.0f / 60.0f), toolbarState);
-        controls.setUiPointerCaptured(toolbarResult.captured);
-        controls.setUiKeyboardCaptured(toolbarResult.keyboardCaptured);
+        window.setTextInputArea(toolbarResult.textInputArea);
+        const bool uiKeyboardCaptured =
+            toolbarResult.keyboardCaptured || inspectorKeyboardCaptured;
+        controls.setUiPointerCaptured(toolbarResult.captured || inspectorPointerCaptured);
+        controls.setUiKeyboardCaptured(uiKeyboardCaptured, session, state);
 
         try {
             applyToolbarAction(toolbarResult, controls, session, connected,
@@ -745,12 +752,11 @@ int main(int argc, char** argv) try {
         if (!desktop.beginFrame()) continue;
         renderer.renderFrame(scene.update(state));
         if (!renderedFirstFrame) {
-            // Exclude the one-time Wyrm IBL bake from simulation time and input damping.
             renderedFirstFrame = true;
             previousFrameStart = Clock::now();
             quantumRemainder = 0.0;
         }
-        drawInspector(inspector, frame, state, extent, dt, connected, audioEnabled);
+        drawInspector(*inspector, frame, state, extent, dt, connected, audioEnabled);
         sprites.begin();
         toolbar.render(sprites);
         sprites.flush();
@@ -758,6 +764,7 @@ int main(int argc, char** argv) try {
         std::this_thread::sleep_until(frameStart + std::chrono::nanoseconds{16'666'667});
     }
     controls.releaseHeldInputs(session, state);
+    window.setTextInputArea(std::nullopt);
     if (soundscape) soundscape->stopDevice();
     desktop.drain();
     return 0;

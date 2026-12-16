@@ -746,7 +746,9 @@ void WorkbenchInput::updateAnimations(float dt, Session& session, bool connected
 
 void WorkbenchInput::handleKeys(const wyrm::core::InputState& input, Session& session,
                                 bool connected, ViewState& state) {
-    const auto pressed = [&input](wyrm::core::Key key) { return input.keyPressed(key); };
+    const auto shortcutPressed = [&input](wyrm::core::Key key) {
+        return input.keyPressed(key, wyrm::core::Modifier::None);
+    };
     releasePendingKeyboard(session, connected, state);
     if (uiKeyboardCaptured_) return;
     if (!keyboardFocused_ && connected && !hostKeysDown_.empty()) {
@@ -757,7 +759,8 @@ void WorkbenchInput::handleKeys(const wyrm::core::InputState& input, Session& se
         releasePendingKeyboard(session, connected, state);
     }
     if (keyboardFocused_) {
-        if (pressed(wyrm::core::Key::Escape) || pressed(wyrm::core::Key::F1)) {
+        if (shortcutPressed(wyrm::core::Key::Escape) ||
+            shortcutPressed(wyrm::core::Key::F1)) {
             setKeyboardFocus(false, session, connected, state);
             return;
         }
@@ -784,33 +787,33 @@ void WorkbenchInput::handleKeys(const wyrm::core::InputState& input, Session& se
         }
         return;
     }
-    if (pressed(wyrm::core::Key::Escape) && removeArmed_) {
+    if (shortcutPressed(wyrm::core::Key::Escape) && removeArmed_) {
         setRemoveArmed(false, state);
         return;
     }
-    if (pressed(wyrm::core::Key::F1)) {
+    if (shortcutPressed(wyrm::core::Key::F1)) {
         setKeyboardFocus(true, session, connected, state);
         return;
     }
-    if (pressed(wyrm::core::Key::I)) state.inspectorOpen = !state.inspectorOpen;
+    if (shortcutPressed(wyrm::core::Key::I)) state.inspectorOpen = !state.inspectorOpen;
     if (state.boardTransitioning) return;
-    if (pressed(wyrm::core::Key::Num1)) selectTool(Tool::Hand, state);
-    if (pressed(wyrm::core::Key::Num2)) selectTool(Tool::Place, state);
-    if (pressed(wyrm::core::Key::Num3)) selectTool(Tool::Iron, state);
-    if (pressed(wyrm::core::Key::Num4)) selectTool(Tool::Wick, state);
-    if (pressed(wyrm::core::Key::Num5)) selectTool(Tool::Wire, state);
-    if (pressed(wyrm::core::Key::Num6)) selectTool(Tool::Probe, state);
-    if (pressed(wyrm::core::Key::C)) toggleCaseMode(state);
-    if (pressed(wyrm::core::Key::P)) toggleSelectedPower(session, connected, state);
-    if (pressed(wyrm::core::Key::F)) flipSelectedBoard(connected, state);
-    if (pressed(wyrm::core::Key::Tab)) nextBoard(state);
-    if (pressed(wyrm::core::Key::R)) resetCamera(state);
-    if (pressed(wyrm::core::Key::N)) nextPart(state);
-    if (pressed(wyrm::core::Key::L)) { state.placeKind = "led"; selectTool(Tool::Place, state); }
-    if (pressed(wyrm::core::Key::G)) { state.placeKind = "resistor"; selectTool(Tool::Place, state); }
-    if (pressed(wyrm::core::Key::B)) { state.placeKind = "button"; selectTool(Tool::Place, state); }
-    if (pressed(wyrm::core::Key::E)) placeRotation_ = static_cast<std::uint8_t>((placeRotation_ + 1U) % 4U);
-    if (pressed(wyrm::core::Key::Q)) placeRotation_ = static_cast<std::uint8_t>((placeRotation_ + 3U) % 4U);
+    if (shortcutPressed(wyrm::core::Key::Num1)) selectTool(Tool::Hand, state);
+    if (shortcutPressed(wyrm::core::Key::Num2)) selectTool(Tool::Place, state);
+    if (shortcutPressed(wyrm::core::Key::Num3)) selectTool(Tool::Iron, state);
+    if (shortcutPressed(wyrm::core::Key::Num4)) selectTool(Tool::Wick, state);
+    if (shortcutPressed(wyrm::core::Key::Num5)) selectTool(Tool::Wire, state);
+    if (shortcutPressed(wyrm::core::Key::Num6)) selectTool(Tool::Probe, state);
+    if (shortcutPressed(wyrm::core::Key::C)) toggleCaseMode(state);
+    if (shortcutPressed(wyrm::core::Key::P)) toggleSelectedPower(session, connected, state);
+    if (shortcutPressed(wyrm::core::Key::F)) flipSelectedBoard(connected, state);
+    if (shortcutPressed(wyrm::core::Key::Tab)) nextBoard(state);
+    if (shortcutPressed(wyrm::core::Key::R)) resetCamera(state);
+    if (shortcutPressed(wyrm::core::Key::N)) nextPart(state);
+    if (shortcutPressed(wyrm::core::Key::L)) { state.placeKind = "led"; selectTool(Tool::Place, state); }
+    if (shortcutPressed(wyrm::core::Key::G)) { state.placeKind = "resistor"; selectTool(Tool::Place, state); }
+    if (shortcutPressed(wyrm::core::Key::B)) { state.placeKind = "button"; selectTool(Tool::Place, state); }
+    if (shortcutPressed(wyrm::core::Key::E)) placeRotation_ = static_cast<std::uint8_t>((placeRotation_ + 1U) % 4U);
+    if (shortcutPressed(wyrm::core::Key::Q)) placeRotation_ = static_cast<std::uint8_t>((placeRotation_ + 3U) % 4U);
 }
 
 void WorkbenchInput::releasePendingKeyboard(Session& session, bool connected,
@@ -876,22 +879,7 @@ InteractionFeedback WorkbenchInput::update(
     state.heat = std::max(0.0f, state.heat - dt / 0.45f);
     if (state.heat <= 0.0f) state.hotPad.reset();
 
-    const bool leftButtonReset =
-        !input.mouseDown(wyrm::core::MouseButton::Left) &&
-        !input.mousePressed(wyrm::core::MouseButton::Left) &&
-        !input.mouseReleased(wyrm::core::MouseButton::Left);
-    const bool mouseInputReset = leftButtonReset &&
-        (!heldButton_.empty() ||
-         (!heldKeyboardPart_.empty() && !heldKeyboardReleasePending_) ||
-         (gesture_ != Gesture::None && gesture_ != Gesture::Button &&
-          gesture_ != Gesture::KeyboardKey));
-    const bool hostKeyReset = std::ranges::any_of(
-        hostKeysDown_, [&input](const auto& entry) {
-            const auto& [key, held] = entry;
-            return !held.releasePending && !input.keyDown(key) &&
-                   !input.keyPressed(key) && !input.keyReleased(key);
-        });
-    if (mouseInputReset || hostKeyReset) {
+    if (input.cancelled()) {
         releaseHeldInputs(session, state, false);
         state.notice = "窗口焦点已切换，已释放按键和按钮。";
     }
@@ -1431,7 +1419,11 @@ void WorkbenchInput::setUiPointerCaptured(bool captured) noexcept {
     uiPointerCaptured_ = captured;
 }
 
-void WorkbenchInput::setUiKeyboardCaptured(bool captured) noexcept {
+void WorkbenchInput::setUiKeyboardCaptured(bool captured, Session& session,
+                                           ViewState& state) {
+    if (captured && !uiKeyboardCaptured_) {
+        releaseHeldInputs(session, state, false);
+    }
     uiKeyboardCaptured_ = captured;
 }
 

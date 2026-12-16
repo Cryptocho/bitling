@@ -8,9 +8,6 @@ set(_bitling_pet_firmware "${_bitling_firmware_dir}/pet.elf")
 if(NOT DEFINED BITLING_COMPONENT_DIR)
     set(BITLING_COMPONENT_DIR "${PROJECT_SOURCE_DIR}/assets/components")
 endif()
-if(NOT WYRM_MINIAUDIO_INCLUDE_DIR)
-    find_path(WYRM_MINIAUDIO_INCLUDE_DIR NAMES miniaudio.h PATH_SUFFIXES miniaudio REQUIRED)
-endif()
 
 function(bitling_workbench_target target)
     target_compile_features(${target} PRIVATE cxx_std_20)
@@ -55,9 +52,6 @@ target_link_libraries(bitling_workbench_toolbar
 add_library(bitling_workbench_audio STATIC audio.cpp soundscape.cpp)
 bitling_workbench_target(bitling_workbench_audio)
 target_include_directories(bitling_workbench_audio PUBLIC "${_bitling_src}")
-target_include_directories(bitling_workbench_audio SYSTEM PRIVATE
-    "${WYRM_MINIAUDIO_INCLUDE_DIR}"
-)
 target_link_libraries(bitling_workbench_audio
     PUBLIC bitling_workbench_session
     PRIVATE wyrm::audio
@@ -157,6 +151,34 @@ if(BUILD_TESTING)
         bitling_firmware_motherboard
     )
 
+    add_executable(bitling_workbench_toolbar_tests
+        "${_bitling_tests}/workbench_toolbar.cpp")
+    bitling_workbench_target(bitling_workbench_toolbar_tests)
+    target_compile_options(bitling_workbench_toolbar_tests PRIVATE -UNDEBUG)
+    target_link_libraries(bitling_workbench_toolbar_tests PRIVATE
+        bitling_workbench_toolbar
+        bitling_workbench_input
+    )
+    add_test(NAME workbench_toolbar
+        COMMAND bitling_workbench_toolbar_tests
+            "${_bitling_uart_firmware}"
+            "${_bitling_scope_firmware}"
+            "${_bitling_synth_firmware}"
+            "${_bitling_pet_firmware}"
+            "${_bitling_firmware_dir}/terminal.elf"
+            "${_bitling_firmware_dir}/radio.elf"
+            "${_bitling_firmware_dir}/motherboard.elf"
+    )
+    add_dependencies(bitling_workbench_toolbar_tests
+        bitling_firmware_uart
+        bitling_firmware_scope
+        bitling_firmware_synth
+        bitling_firmware_pet
+        bitling_firmware_terminal
+        bitling_firmware_radio
+        bitling_firmware_motherboard
+    )
+
     add_executable(bitling_workbench_runtime_tests "${_bitling_tests}/workbench_runtime.cpp")
     bitling_workbench_target(bitling_workbench_runtime_tests)
     target_compile_options(bitling_workbench_runtime_tests PRIVATE -UNDEBUG)
@@ -181,6 +203,7 @@ if(BUILD_TESTING)
     target_link_libraries(bitling_workbench_audio_tests PRIVATE
         bitling_workbench_audio
         bitling_workbench_session
+        wyrm::audio
     )
     add_test(NAME workbench_audio COMMAND bitling_workbench_audio_tests)
 endif()

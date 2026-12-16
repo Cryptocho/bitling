@@ -28,27 +28,75 @@ constexpr Color hover{0.20f, 0.31f, 0.34f, 1};
 constexpr Color pressed{0.06f, 0.11f, 0.12f, 1};
 constexpr float swatchWidth = 160;
 
-Font loadFont(wyrm::graphics::Device& device, const std::optional<std::filesystem::path>& path) {
-    if (path) return Font::load(device, *path, 16);
-    // Prefer a CJK face; keep Latin text scalable even on a minimal desktop.
-    for (const char* candidate : {
-             "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
-             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-             "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
-             "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.otf.ttc",
-             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-             "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"}) {
+struct FontFace final {
+    std::string_view path;
+    long collectionIndex = 0;
+};
+
+constexpr std::array cjkFonts{
+    FontFace{"/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc", 2},
+    FontFace{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2},
+    FontFace{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2},
+    FontFace{"/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", 2},
+    FontFace{"/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.otf.ttc", 2},
+    FontFace{"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
+    FontFace{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+};
+
+constexpr std::array latinFonts{
+    FontFace{"/usr/share/fonts/noto/NotoSans-Regular.ttf", 0},
+    FontFace{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+};
+
+template <std::size_t N>
+std::optional<std::filesystem::path> addFirstAvailableFace(
+    Font& font, const std::array<FontFace, N>& candidates) {
+    for (const auto& candidate : candidates) {
         std::error_code error;
-        if (!std::filesystem::is_regular_file(candidate, error)) continue;
+        if (!std::filesystem::is_regular_file(candidate.path, error)) continue;
         try {
-            return Font::load(device, candidate, 16);
+            font.addFallback(candidate.path, candidate.collectionIndex);
+            if (font.hasGlyph(U'焊') && font.hasGlyph(U'板') && font.hasGlyph(U'针')) {
+                return std::filesystem::path(candidate.path);
+            }
         } catch (const std::runtime_error&) {
             // An unreadable system font should not prevent launching the bench.
         }
     }
+    return std::nullopt;
+}
+
+Font loadFont(wyrm::graphics::Device& device,
+              const std::optional<std::filesystem::path>& path,
+              std::optional<std::filesystem::path>& selectedPath) {
+    if (path) {
+        selectedPath = path;
+        return Font::load(device, *path, 16);
+    }
+    // Use the Simplified Chinese face in Noto's TTC collections, not their Japanese default.
+    for (const auto& candidate : cjkFonts) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(candidate.path, error)) continue;
+        try {
+            Font font = Font::load(device, candidate.path, 16, candidate.collectionIndex);
+            selectedPath = std::filesystem::path(candidate.path);
+            return font;
+        } catch (const std::runtime_error&) {
+            // An unreadable system font should not prevent launching the bench.
+        }
+    }
+    for (const auto& candidate : latinFonts) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(candidate.path, error)) continue;
+        try {
+            Font font = Font::load(device, candidate.path, 16, candidate.collectionIndex);
+            selectedPath.reset();
+            return font;
+        } catch (const std::runtime_error&) {
+            // An unreadable system font should not prevent launching the bench.
+        }
+    }
+    selectedPath.reset();
     return Font::builtin(device);
 }
 
@@ -112,11 +160,13 @@ Text shellName(Text id, bool chinese) {
 
 bool dismissShortcut(const wyrm::core::InputState& input, bool typing) {
     using Key = wyrm::core::Key;
-    if (input.keyPressed(Key::Escape) || input.keyPressed(Key::F1)) return true;
+    using Modifier = wyrm::core::Modifier;
+    if (input.keyPressed(Key::Escape, Modifier::None) ||
+        input.keyPressed(Key::F1, Modifier::None)) return true;
     if (typing) return false;
     for (Key key : {Key::N, Key::L, Key::G, Key::B, Key::Tab, Key::Num1, Key::Num2,
                     Key::Num3, Key::Num4, Key::Num5, Key::Num6}) {
-        if (input.keyPressed(key)) return true;
+        if (input.keyPressed(key, Modifier::None)) return true;
     }
     return false;
 }
@@ -131,13 +181,6 @@ struct Toolbar::Choice {
 
 void Toolbar::button(Text id, Text label, ButtonStyle style, float scale) {
     const float space = style.size.width.value - style.padding.left - style.padding.right - 2;
-    auto& face = labelFont(label);
-    if (&face != &font_) {
-        const float offset = (style.padding.left - style.padding.right) / 2;
-        fallbackLabels_.push_back({std::string(id), fit(face, label, 1, space), offset, style.textColor});
-        ui_.button(id, "", style);
-        return;
-    }
     style.fontSize = std::round(font_.lineHeight() * scale);
     if (font_.lineHeight() == 8 && !label.empty()) {
         // Builtin ASCII has square cells, unlike a proportional desktop font.
@@ -183,42 +226,17 @@ void Toolbar::pickerRows(float width, std::span<const Choice> choices, bool tabs
     }
 }
 
-void Toolbar::editChannel(const wyrm::core::InputState& input) {
-    using Key = wyrm::core::Key;
-    // A fast Ctrl+V can arrive as V-down and Ctrl-up in the same poll.
-    // An ordinary V produces committed text; never fetch the clipboard for it.
-    const bool ctrl = input.keyDown(Key::LeftControl) || input.keyDown(Key::RightControl) ||
-                      input.keyReleased(Key::LeftControl) || input.keyReleased(Key::RightControl);
-    if (input.keyPressed(Key::Backspace) && !channelName_.empty()) {
-        auto last = channelName_.size() - 1;
-        while (last && (channelName_[last] & 0xc0) == 0x80) --last;
-        channelName_.resize(ctrl ? 0 : last);
-    }
-    if (ctrl && input.keyPressed(Key::V) && input.textInput().empty() && readClipboard_) {
-        if (const char* pasted = readClipboard_()) channelName_.append(pasted);
-    } else {
-        // Use committed UTF-8 (including IME output), not the physical key map.
-        channelName_.append(input.textInput());
-    }
-}
-
 Toolbar::Toolbar(wyrm::graphics::Device& device, const std::optional<std::filesystem::path>& font,
-                 ReadClipboard readClipboard)
-    : font_(loadFont(device, font)), ui_(font_), chinese_(supportsChinese(font_)),
-      readClipboard_(readClipboard) {
-    // Wyrm's UI takes a single face. A Latin --font should not turn user-supplied
-    // Chinese names and notices into boxes when a CJK system font exists.
-    if (font && !chinese_) {
-        auto system = loadFont(device, std::nullopt);
-        if (supportsChinese(system)) fallback_ = std::move(system);
+                 ReadClipboard readClipboard, WriteClipboard writeClipboard)
+    : font_(loadFont(device, font, chineseFontPath_)), ui_(font_),
+      chinese_(supportsChinese(font_)) {
+    if (!chinese_) {
+        chineseFontPath_.reset();
+        chineseFontPath_ = addFirstAvailableFace(font_, cjkFonts);
+        chinese_ = supportsChinese(font_);
     }
-}
-
-Font& Toolbar::labelFont(Text text) {
-    if (fallback_ && std::ranges::any_of(text, [](unsigned char c) { return c >= 0x80; })) {
-        return *fallback_;
-    }
-    return font_;
+    ui_.setClipboardReader(std::move(readClipboard));
+    ui_.setClipboardWriter(std::move(writeClipboard));
 }
 
 ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::Extent2D viewport,
@@ -232,9 +250,11 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
     if ((tray_ == "channels" && !channels) || (tray_ == "shells" && state.shellOptions.empty())) tray_ = {};
     const bool picker = !tray_.empty();
     const bool editing = tray_ == "channels";
-    if (editing) editChannel(input);
-    const bool canSubmit = editing && Session::validChannelName(channelName_);
-    const bool invalidName = editing && !channelName_.empty() && !canSubmit;
+    const bool suppressCompositionKeys =
+        !input.preeditText().empty() || (input.preeditChanged() && preeditActive_);
+    preeditActive_ = !input.preeditText().empty();
+    const bool channelValidBeforeInput = Session::validChannelName(channelName_);
+    const bool invalidName = editing && !channelName_.empty() && !channelValidBeforeInput;
     const auto partCaption = [&]() -> std::string {
         if (removing) return std::string(tr("拆件", "Remove"));
         if (channels) {
@@ -303,7 +323,6 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
     const float available = width - 2 * inset;
     showKeys_ = available >= 690 && !typing && !editing;
     powered_ = state.powered;
-    fallbackLabels_.clear();
     PanelStyle root;
     root.alignX = Align::Center;
     root.padding = {inset, inset, inset, 6};
@@ -419,20 +438,23 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
             row.gap = 4;
             row.size.width = Axis::grow();
             ui_.panel("new-channel", row);
-            PanelStyle field;
+            TextFieldStyle field;
             field.size = {Axis::grow(), Axis::fixed(36)};
             field.borderColor = invalidName ? amber : mint;
             field.borderWidth = {0, 0, 0, 2};
             field.background = base;
-            ui_.panel("channel-entry", field);
-            ui_.endPanel();
+            field.hoverBackground = hover;
+            field.focusedBackground = pressed;
+            field.textColor = ink;
+            field.fontSize = std::max(font_.lineHeight(), 14.0f);
+            ui_.textField("channel-name", channelName_, field);
             ButtonStyle submit;
             submit.size = {Axis::fixed(94), Axis::fixed(36)};
             submit.padding = {};
-            submit.background = canSubmit ? mint : base;
-            submit.hoverBackground = canSubmit ? ink : base;
-            submit.pressedBackground = canSubmit ? amber : base;
-            submit.textColor = canSubmit ? panel : Color{0.58f, 0.64f, 0.66f, 1};
+            submit.background = channelValidBeforeInput ? mint : base;
+            submit.hoverBackground = channelValidBeforeInput ? ink : base;
+            submit.pressedBackground = channelValidBeforeInput ? amber : base;
+            submit.textColor = channelValidBeforeInput ? panel : Color{0.58f, 0.64f, 0.66f, 1};
             button("set-channel", tr("确定", "Use"), submit, 1);
             ui_.endPanel();
         }
@@ -459,6 +481,7 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
     read(boardControls);
     read(audio);
     read(tools);
+    const bool canSubmit = editing && Session::validChannelName(channelName_);
     if (picker) {
         help = tr("选择元件后点击放置，按 Esc 收起", "Choose a part. Esc closes the tray.");
         if (tray_ == "mcu") help = tr("每块扩展洞洞板只能放一枚匹配型号的主控", "One matching MCU per 36 x 24 perfboard.");
@@ -466,10 +489,17 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
         if (editing) {
             help = invalidName
                 ? tr("频道名不能全为空白或含有控制字符", "Use a nonblank name without control characters.")
-                : tr("输入频道名，Enter 确认，Esc 取消", "Channel name: Enter to use, Esc to cancel.");
-            using Key = wyrm::core::Key;
-            if (canSubmit && !input.keyPressed(Key::Escape) &&
-                (ui_.clicked("set-channel") || input.keyPressed(Key::Enter) || input.keyPressed(Key::KeypadEnter))) {
+                : tr("点击输入框后输入频道名，Enter / 小键盘 Enter 确认，Esc 取消",
+                     "Click the field to type; Enter or numpad Enter uses it, Esc cancels.");
+            const bool keypadSubmitted =
+                ui_.interaction("channel-name").focused &&
+                input.keyPressed(wyrm::core::Key::KeypadEnter,
+                                 wyrm::core::Modifier::None) &&
+                !suppressCompositionKeys;
+            if (canSubmit &&
+                (ui_.clicked("set-channel") ||
+                 ui_.interaction("channel-name").submitted ||
+                 keypadSubmitted)) {
                 result.action = Action::SelectChannel;
                 result.channel = channelName_;
             }
@@ -505,10 +535,9 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
     }
     notice_ = !picker && !state.notice.empty() && !hovered;
     const auto message = notice_ ? state.notice : (typing && !picker ? exitHint : help);
-    const auto& face = labelFont(message);
-    hint_ = fit(face, message, hintScale(face), available - 20);
+    hint_ = fit(font_, message, hintScale(font_), available - 20);
     const auto slot = ui_.bounds("hint").rect;
-    const float hintWidth = face.measureText(hint_, hintScale(face)).x + 20;
+    const float hintWidth = font_.measureText(hint_, hintScale(font_)).x + 20;
     hintBox_ = {std::round(slot.x + (slot.width - hintWidth) / 2), slot.y, hintWidth, slot.height};
 
     const auto mouse = input.mousePosition();
@@ -520,51 +549,25 @@ ToolbarResult Toolbar::update(const wyrm::core::InputState& input, wyrm::core::E
         if (picker) tray_ = {};
         else if (channels) tray_ = "channels";
         else if (!catalog.empty()) tray_ = (selected == catalog.end() ? catalog.front() : *selected).groupId;
-    } else if (picker && (dismiss || result.action != Action::None || dismissShortcut(input, typing || editing))) {
+    } else if (picker &&
+               (dismiss || result.action != Action::None ||
+                (!suppressCompositionKeys &&
+                 dismissShortcut(input, typing || editing)))) {
         tray_ = {};
     }
     if (!editing && tray_ == "channels") channelName_.clear();
-    // Keep Enter/Esc captured on the frame in which they close the editor.
-    result.keyboardCaptured = editing || tray_ == "channels";
+    result.keyboardCaptured = editing || tray_ == "channels" || ui_.capturesKeyboard();
+    if (tray_ == "channels") result.textInputArea = ui_.textInputArea();
     // A press that leaves the strip must not place a part on release in the scene.
     if (input.mousePressed(left)) dragging_ = hovered || overHint || dismiss;
-    result.captured = hovered || overHint || dragging_;
+    result.captured = ui_.capturesPointer() || hovered || overHint || dragging_;
     if (!input.mouseDown(left)) dragging_ = false;
+    if (input.cancelled()) dragging_ = false;
     return result;
 }
 
 void Toolbar::render(wyrm::render2d::SpriteBatch& batch) {
     ui_.render(batch);
-    if (const auto field = ui_.bounds("channel-entry"); field.found) {
-        const auto r = field.rect;
-        const Text placeholder = chinese_ ? "新建频道…" : "New channel...";
-        Text text = channelName_.empty() ? placeholder : Text(channelName_);
-        // Shape only a visible tail for large pastes. Keep the submitted value intact.
-        if (text.size() > 512) {
-            text.remove_prefix(text.size() - 512);
-            while (!text.empty() && (text.front() & 0xc0) == 0x80) text.remove_prefix(1);
-        }
-        std::string singleLine(text);
-        for (char& c : singleLine) {
-            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
-        }
-        text = singleLine;
-        auto& face = labelFont(text);
-        const float scale = face.lineHeight() == 8 ? 1.5f : 1.0f;
-        const auto size = face.measureText(text, scale);
-        const float x = r.x + 12 - std::max(0.0f, size.x + 24 - r.width);
-        const float cursorX = channelName_.empty() ? r.x + 8 : x + size.x + 2;
-        batch.pushClipRect({r.x + 6, r.y, r.width - 12, r.height});
-        batch.drawText(face, text, glm::round(glm::vec2{x, r.y + (r.height - size.y) / 2}), scale,
-                       channelName_.empty() ? Color{0.63f, 0.71f, 0.73f, 1} : ink);
-        batch.drawRect({std::round(cursorX), r.y + 8, 2, r.height - 16}, mint);
-        batch.popClipRect();
-    }
-    for (const auto& [id, text, offset, color] : fallbackLabels_) {
-        const auto r = ui_.bounds(id).rect;
-        const glm::vec2 center{r.x + r.width / 2 + offset, r.y + r.height / 2};
-        batch.drawText(*fallback_, text, glm::round(center - fallback_->measureText(text) * 0.5f), 1, color);
-    }
     for (Text id : {"board", "case", "source"}) {
         const auto bounds = ui_.bounds(id);
         if (!bounds.found || bounds.rect.width < 72) continue;
@@ -610,10 +613,9 @@ void Toolbar::render(wyrm::render2d::SpriteBatch& batch) {
             batch.drawText(font_, key, glm::round(middle - font_.measureText(key, scale) * 0.5f), scale, ink);
         }
     }
-    auto& face = labelFont(hint_);
-    const float y = hintBox_.y + (hintBox_.height - face.lineHeight() * hintScale(face)) / 2;
+    const float y = hintBox_.y + (hintBox_.height - font_.lineHeight() * hintScale(font_)) / 2;
     batch.drawRect(hintBox_, panel);
-    batch.drawText(face, hint_, {hintBox_.x + 10, std::round(y)}, hintScale(face), notice_ ? amber : ink);
+    batch.drawText(font_, hint_, {hintBox_.x + 10, std::round(y)}, hintScale(font_), notice_ ? amber : ink);
 }
 
 } // namespace bitling::workbench

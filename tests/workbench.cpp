@@ -187,6 +187,7 @@ void checkPreview(SceneView& view, ViewState& state) {
     state.hover = Pad{board.id, board.gridWidth - 1, board.gridHeight - 1};
     state.tool = Tool::Place;
     const auto& scene = view.update(state);
+    require(!draw(scene, "preview/led_0").castShadow, "preview casts a physical shadow");
     const auto local = glm::inverse(state.boards.at(board.id).pose) * draw(scene, "preview/led_0").transform;
     for (int i = 0; i < 2; ++i) {
         // Recover the two bent legs from the lens origin. The rotated pair must
@@ -303,16 +304,22 @@ void checkWorkshop(SceneView& view, wyrm::render3d::Renderer& renderer, wyrm::gr
     const auto red = projected(rgba, clip * draw(powered, "led_rgb/led_0").transform[3]);
     require(red.r > red.g + 60 && red.r > red.b + 60, "RGB did not follow red channel current");
 
+    const auto redLens = draw(powered, "led_rgb/led_0");
+    const auto count = powered.objects.size();
+    state.parts.at("led_rgb").rgbLed->brightness[0] *= .5f;
+    const auto& dimmed = draw(view.update(state), "led_rgb/led_0");
+    require(dimmed.material == redLens.material && dimmed.emissiveMultiplier == .5f * redLens.emissiveMultiplier,
+            "changing RGB current replaced the lens or missed the brightness change");
     // Bypass current limiting only on the green die. After one flash and a
     // short puff, the independent red die should still be emitting.
-    const auto redLens = draw(powered, "led_rgb/led_0").material;
-    const auto count = powered.objects.size();
     connect({board.id, Pin::Vcc}, rgbPin(2));
     const auto& flash = refresh();
-    require(flash.objects.size() > count && draw(flash, "led_rgb/led_0").material != redLens,
+    require(flash.objects.size() > count && draw(flash, "led_rgb/led_0").material != redLens.material,
             "RGB overcurrent failed to flash and smoke");
     const auto& settled = refresh(1500);
-    require(settled.objects.size() == count && draw(settled, "led_rgb/led_0").material == redLens,
+    const auto& recovered = draw(settled, "led_rgb/led_0");
+    require(settled.objects.size() == count && recovered.material == redLens.material &&
+            recovered.emissiveMultiplier == redLens.emissiveMultiplier,
             "RGB fault replayed or extinguished a healthy channel");
 
     // Imported names may refer to an unavailable asset. They are identifiers,
@@ -346,9 +353,17 @@ void checkDisplay(const wyrm::Scene& scene, const ViewState& state, const std::v
     require(matching * 10 > expected * 8, id + ": projected display does not match guest bits");
 }
 
-// Sample the panel normal to its *authored* glass. Both firmware palettes have
-// bright green glyphs, some with and some without blue. Check both channels:
-// byte-swapped 565 can still be legible, as can the wrong display orientation.
+// Look straight down the normal of the authored glass, including the tilted terminal.
+glm::mat4 closeup(ViewState& state, const glm::mat4& glass, float height) {
+    auto& camera = state.camera;
+    camera.target = glm::vec3(glass[3]);
+    camera.position = camera.target + glm::vec3(glass[1]) * (height * 2.15f);
+    camera.up = -glm::vec3(glass[2]);
+    return camera.projection(float(extent.width) / extent.height) * camera.view() * glass;
+}
+
+// Both firmware palettes have bright green glyphs, some with and some without
+// blue. Byte-swapped 565 can still be legible, as can the wrong orientation.
 void checkPanel(wyrm::graphics::Device& device, wyrm::render3d::Renderer& renderer, SceneView& view,
                 ViewState& state, const std::string& id, float width, float height) {
     const auto& frame = state.parts.at(id).panel;
@@ -356,11 +371,7 @@ void checkPanel(wyrm::graphics::Device& device, wyrm::render3d::Renderer& render
             id + ": missing RGB565 guest bytes");
     const auto glass = draw(view.update(state), id + "/display_0").transform;
     const auto before = state.camera;
-    auto& camera = state.camera;
-    camera.target = glm::vec3(glass[3]);
-    camera.position = camera.target + glm::vec3(glass[1]) * (height * 2.1f);
-    camera.up = -glm::vec3(glass[2]);
-    const glm::mat4 clip = camera.projection(float(extent.width) / extent.height) * camera.view() * glass;
+    const auto clip = closeup(state, glass, height);
     renderer.renderFrame(view.update(state));
     const auto rgba = device.pixels();
     unsigned expected = 0, matching = 0, background = 0, dark = 0;
@@ -384,7 +395,52 @@ void checkPanel(wyrm::graphics::Device& device, wyrm::render3d::Renderer& render
     std::cout << id << ": RGB565=" << matching << '/' << expected << '\n';
     require(expected > 100 && matching * 5 > expected * 4 && dark * 10 > background * 9,
             id + ": wrong panel orientation, colors or contrast");
-    camera = before;
+    state.camera = before;
+}
+
+void checkScreenUpdates(wyrm::graphics::Device& device, wyrm::render3d::Renderer& renderer, SceneView& view,
+                        ViewState state) {
+    // Reinterpret exactly the same bytes with a new stride, not a new frame.
+    auto& terminal = state.parts.at("terminal-display");
+    auto& panel = *terminal.panel;
+    std::swap(panel.width, panel.height);
+    checkPanel(device, renderer, view, state, terminal.id, .352f, .264f);
+    std::swap(panel.width, panel.height);
+
+    const auto& scene = view.update(state);
+    const auto lcd = draw(scene, terminal.id + "/display_0");
+    const auto oled = draw(scene, "oled-pet/display_0");
+    // Only the first and last pixels are lit. Simulate a panel delta received
+    // while off, followed by an unchanged frame once back on.
+    std::ranges::fill(panel.framebuffer, 0);
+    panel.framebuffer[0] = panel.framebuffer[panel.framebuffer.size() - 2] = 0x07;
+    panel.framebuffer[1] = panel.framebuffer.back() = 0xe0;
+    state.boards.at("terminal").powered = false;
+    require(draw(view.update(state), terminal.id + "/display_0").material != lcd.material, "panel stayed on");
+    terminal.panelPixelsChanged = false;
+    state.boards.at("terminal").powered = true;
+    auto& pages = state.parts.at("oled-pet").display->framebuffer;
+    pages.fill(0);
+    pages.front() = 1;
+    pages.back() = 0x80;
+    auto check = [&](const auto& screen, float width, float height, unsigned cols, unsigned rows) {
+        const auto clip = closeup(state, screen.transform, height);
+        const auto& changed = view.update(state);
+        require(draw(changed, screen.name).material == screen.material, screen.name + ": replaced on update");
+        renderer.renderFrame(changed);
+        const auto rgba = device.pixels();
+        auto green = [&](unsigned x, unsigned y) {
+            return projected(rgba, clip * glm::vec4(((x + .5f) / cols - .5f) * width, 0,
+                                                    ((y + .5f) / rows - .5f) * height, 1)).g;
+        };
+        // Allow bloom around a single bright OLED cell, but not a second lit cell.
+        require(green(0, 0) > 145 && green(cols - 1, rows - 1) > 145 &&
+                green(0, rows - 1) < 100 && green(cols - 1, 0) < 100 &&
+                green(0, 0) > std::max(green(1, 0), green(0, 1)) + 85,
+                screen.name + ": cropped, stale or bleeding edges");
+    };
+    check(lcd, .352f, .264f, panel.width, panel.height);
+    check(oled, .42f, .21f, 128, 64);
 }
 
 void checkReadback(Session& session, ViewState state, const fs::path& output, bool living) {
@@ -505,13 +561,17 @@ void checkReadback(Session& session, ViewState state, const fs::path& output, bo
     syncViewState(session.poll(), state);
     const auto& next = view.update(state);
     const bool changed = oldTrace != state.parts.at("oled-dsp1").display->framebuffer;
-    require((living || changed) && changed == (draw(next, "oled-dsp1/display_0").material != scopeScreen),
-            "scope texture did not track guest changes");
+    require((living || changed) && draw(next, "oled-dsp1/display_0").material == scopeScreen &&
+            draw(next, "oled-pet/display_0").material == petScreen,
+            "OLED update replaced the material or guest trace stalled");
     const auto updated = capture(next);
     checkDisplay(next, state, updated, "oled-pet");
     // The motherboard goes idle after a reply, unlike the continuous M0 sender.
     checkDisplay(next, state, updated, "oled-dsp1", living);
-    if (living) checkPanel(device, renderer, view, state, "radio-tft", .216f, .1728f);
+    if (living) {
+        checkPanel(device, renderer, view, state, "radio-tft", .216f, .1728f);
+        checkScreenUpdates(device, renderer, view, state);
+    }
 
     const auto pet = std::ranges::find(state.layout.boards, "pet", &sim::Board::id);
     require(pet != state.layout.boards.end(), "pet board missing");

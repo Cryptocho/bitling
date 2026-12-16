@@ -8,7 +8,13 @@
 #include <optional>
 #include <span>
 
+namespace wyrm::audio {
+class AudioDevice;
+}
+
 namespace bitling::workbench {
+
+class Soundscape;
 
 struct AudioEmitterId final {
     std::uint32_t slot = 0;
@@ -32,8 +38,8 @@ struct AudioEmitterStats final {
 };
 
 // Mixes mono 96 kHz board signals to interleaved 48 kHz stereo. Each emitter
-// has one sample producer; renderStereo48k (or the device callback) is the
-// single consumer. Listener/emitter controls are safe to update while running.
+// has one sample producer; offline rendering or the device pump is the single
+// consumer. Listener/emitter controls are safe to update while running.
 class SpatialAudioMixer final {
 public:
     static constexpr std::uint32_t sampleRate = 48'000;
@@ -69,17 +75,21 @@ public:
                      glm::vec3 up = {0.0f, 1.0f, 0.0f});
 
     // Writes interleaved L/R frames; an odd trailing sample is set to silence.
-    // This is the headless test path and the same mixer used by miniaudio.
+    // This remains available for deterministic offline mixing.
     void renderStereo48k(std::span<float> interleavedStereo) noexcept;
     [[nodiscard]] AudioEmitterStats stats(AudioEmitterId emitter) const noexcept;
 
-    // Opens the host's default 48 kHz stereo output. No device is opened until
-    // explicitly started, so construction and headless mixing need no hardware.
-    void startDevice();
-    void stopDevice() noexcept;
     [[nodiscard]] bool isDeviceRunning() const noexcept;
 
 private:
+    friend class Soundscape;
+    // Creates the Wyrm output device lazily with headless fallback disabled.
+    [[nodiscard]] std::uint64_t startDevice();
+    [[nodiscard]] std::uint64_t startDevice(
+        wyrm::audio::AudioDevice& device);
+    void stopDevice() noexcept;
+    [[nodiscard]] std::uint64_t pumpDevice(std::uint64_t frames);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

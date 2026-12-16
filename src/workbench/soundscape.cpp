@@ -81,7 +81,7 @@ struct Soundscape::Impl final {
 
     [[nodiscard]] Source& ensureSource(const std::string& id) {
         Source& source = sources[id];
-        if (!source.emitter) {
+        if (!source.emitter && !source.muted) {
             const auto created = mixer.createEmitter(
                 {.minDistance = 0.1f,
                  .maxDistance = 4.0f,
@@ -95,6 +95,7 @@ struct Soundscape::Impl final {
     }
 
     void pushBlock(Source& source, const daemon::AudioBlock& block,
+                   bool queueAudio,
                    std::array<float, SpatialAudioMixer::ringCapacitySamples>&
                        converted) noexcept {
         if (block.sampleRateHz != SpatialAudioMixer::inputSampleRate) {
@@ -141,7 +142,8 @@ struct Soundscape::Impl final {
                     converted[i - tailSkip] = output;
                 }
             }
-            if (source.emitter && !source.muted && queuedSamples != 0) {
+            if (queueAudio && source.emitter && !source.muted &&
+                queuedSamples != 0) {
                 (void)mixer.pushPcm96k(
                     *source.emitter,
                     std::span<const float>(converted.data(), queuedSamples));
@@ -188,6 +190,52 @@ struct Soundscape::Impl final {
     std::size_t nextSizzleEmitter = 0;
     std::map<std::string, Source, std::less<>> sources;
     std::uint32_t noiseState = 0x9e3779b9U;
+    std::uint64_t lastFrameSampleIndex = 0;
+    std::uint8_t outputSampleRemainder = 0;
+    bool hasOutputSampleIndex = false;
+    bool hasStartedDevice = false;
+    bool discardStoppedTime = false;
+    bool guestSampleAdvancedThisUpdate = false;
+    std::uint64_t pendingSizzleFrames = 0;
+
+    [[nodiscard]] std::uint64_t outputFramesFor(
+        const daemon::Frame& frame) noexcept {
+        std::uint64_t inputSamples = 0;
+        guestSampleAdvancedThisUpdate = false;
+        if (hasOutputSampleIndex && !discardStoppedTime) {
+            if (frame.sampleIndex >= lastFrameSampleIndex) {
+                inputSamples = frame.sampleIndex - lastFrameSampleIndex;
+            } else {
+                outputSampleRemainder = 0;
+            }
+        } else {
+            outputSampleRemainder = 0;
+            for (const daemon::AudioBlock& block : frame.audio) {
+                if (block.sampleRateHz != SpatialAudioMixer::inputSampleRate) {
+                    continue;
+                }
+                inputSamples = std::max<std::uint64_t>(
+                    inputSamples,
+                    std::min<std::uint64_t>(
+                        block.voltages.size(),
+                        SpatialAudioMixer::ringCapacitySamples));
+            }
+        }
+        lastFrameSampleIndex = frame.sampleIndex;
+        hasOutputSampleIndex = true;
+        discardStoppedTime = false;
+        guestSampleAdvancedThisUpdate = inputSamples != 0;
+
+        const std::uint64_t oddSamples =
+            (inputSamples & 1U) + outputSampleRemainder;
+        outputSampleRemainder = static_cast<std::uint8_t>(oddSamples & 1U);
+        return inputSamples / 2 + oddSamples / 2;
+    }
+
+    void accountRenderedSizzle(std::uint64_t frames) noexcept {
+        pendingSizzleFrames =
+            frames >= pendingSizzleFrames ? 0 : pendingSizzleFrames - frames;
+    }
 };
 
 Soundscape::Soundscape(std::size_t maxSources)
@@ -236,12 +284,14 @@ void Soundscape::update(const daemon::Frame& frame,
     }
 
     std::array<float, SpatialAudioMixer::ringCapacitySamples> converted{};
+    const bool queueAudio =
+        !impl_->hasStartedDevice || impl_->mixer.isDeviceRunning();
     for (const daemon::AudioBlock& block : frame.audio) {
         const auto found = impl_->sources.find(block.source);
         if (found == impl_->sources.end() || !found->second.present) {
             continue;
         }
-        impl_->pushBlock(found->second, block, converted);
+        impl_->pushBlock(found->second, block, queueAudio, converted);
     }
 
     for (const auto& [id, source] : impl_->sources) {
@@ -252,6 +302,21 @@ void Soundscape::update(const daemon::Frame& frame,
         impl_->mixer.setEmitterGain(
             *source.emitter, source.muted ? 0.0f : 1.0f);
         impl_->mixer.setDirectMonitor(*source.emitter, source.directMonitor);
+    }
+    const std::uint64_t outputFrames = impl_->outputFramesFor(frame);
+    if (queueAudio) {
+        // Guest samples stay sample-clocked; only drain the local SFX tail on
+        // host time while the guest clock is frozen.
+        const bool pumpPausedSizzle =
+            !impl_->guestSampleAdvancedThisUpdate &&
+            impl_->pendingSizzleFrames != 0 &&
+            impl_->mixer.isDeviceRunning();
+        const std::uint64_t framesToPump =
+            pumpPausedSizzle
+                ? impl_->pendingSizzleFrames
+                : outputFrames;
+        impl_->accountRenderedSizzle(
+            impl_->mixer.pumpDevice(framesToPump));
     }
 }
 
@@ -278,6 +343,9 @@ void Soundscape::setMuted(std::string_view sourceId, bool muted) {
 }
 
 void Soundscape::sizzleAtWyrmPosition(glm::vec3 position) {
+    if (impl_->hasStartedDevice && !impl_->mixer.isDeviceRunning()) {
+        return;
+    }
     const AudioEmitterId emitter =
         impl_->sizzleEmitters[impl_->nextSizzleEmitter];
     impl_->nextSizzleEmitter =
@@ -298,14 +366,31 @@ void Soundscape::sizzleAtWyrmPosition(glm::vec3 position) {
         samples[i] = noise * kSizzleGain * envelope;
     }
     (void)impl_->mixer.pushPcm96k(emitter, samples);
+    impl_->pendingSizzleFrames = std::max<std::uint64_t>(
+        impl_->pendingSizzleFrames, samples.size() / 2);
 }
 
 void Soundscape::startDevice() {
-    impl_->mixer.startDevice();
+    const bool alreadyRunning = impl_->mixer.isDeviceRunning();
+    impl_->accountRenderedSizzle(impl_->mixer.startDevice());
+    if (!alreadyRunning) {
+        impl_->discardStoppedTime = impl_->hasStartedDevice;
+        impl_->hasStartedDevice = true;
+    }
+}
+
+void Soundscape::startDevice(wyrm::audio::AudioDevice& device) {
+    const bool alreadyRunning = impl_->mixer.isDeviceRunning();
+    impl_->accountRenderedSizzle(impl_->mixer.startDevice(device));
+    if (!alreadyRunning) {
+        impl_->discardStoppedTime = impl_->hasStartedDevice;
+        impl_->hasStartedDevice = true;
+    }
 }
 
 void Soundscape::stopDevice() noexcept {
     impl_->mixer.stopDevice();
+    impl_->pendingSizzleFrames = 0;
 }
 
 SpatialAudioMixer& Soundscape::mixer() noexcept {

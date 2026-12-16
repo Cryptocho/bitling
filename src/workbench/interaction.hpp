@@ -62,7 +62,7 @@ public:
     void focusBoard(ViewState& state, std::string_view board);
 
     void setUiPointerCaptured(bool captured) noexcept;
-    void setUiKeyboardCaptured(bool captured) noexcept;
+    void setUiKeyboardCaptured(bool captured, Session& session, ViewState& state);
 
 private:
     enum class Gesture : std::uint8_t {

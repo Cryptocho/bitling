@@ -627,6 +627,19 @@ void testCatalogControlsWideBoardAndChannels(char** argv) {
     const sim::Board* board = findBoard(state.layout, wideBoard.id);
     require(board && board->gridWidth == 36 && board->gridHeight == 24,
             "36x24 layout dimensions were not retained");
+    const std::string initialPart = state.placeKind;
+    input.setKey(wyrm::core::Key::LeftControl, true);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    input.setKey(wyrm::core::Key::N, true, wyrm::core::Modifier::Control);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    require(state.placeKind == initialPart,
+            "Ctrl+N unexpectedly triggered the unmodified next-part shortcut");
+    input.setKey(wyrm::core::Key::N, false);
+    input.setKey(wyrm::core::Key::LeftControl, false);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
     const sim::Pad farPad{wideBoard.id, 35, 23};
     const glm::vec2 farPixel = screenPoint(
         state.camera, WorkbenchInput::padWorld(state, farPad), extent);
@@ -835,7 +848,7 @@ void testFocusResetAndGracefulRelease(char** argv) {
     frame = refresh(session, state);
     const daemon::PartFrame* keyboard = findPart(frame, "keyboard-terminal");
     require(keyboard && keyboard->keyboard && keyboard->keyboard->keys[25],
-            "focused terminal H key was not held before input reset");
+            "focused terminal H key was not held before focus loss");
 
     const sim::Part* button = findPart(state.layout, "button-feed");
     require(button != nullptr, "LivingDesk pet feed button is missing");
@@ -848,18 +861,19 @@ void testFocusResetAndGracefulRelease(char** argv) {
     frame = refresh(session, state);
     const daemon::PartFrame* buttonFrame = findPart(frame, "button-feed");
     require(buttonFrame && buttonFrame->button && buttonFrame->button->pressed,
-            "pet button was not held before input reset");
+            "pet button was not held before focus loss");
 
-    // Wyrm's focus-loss path calls InputState::reset() without release edges.
-    input.reset();
+    // Wyrm reports focus loss through cancellation, without ordinary release edges.
+    input.cancel();
     input.beginStep();
     (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
     frame = refresh(session, state);
     keyboard = findPart(frame, "keyboard-terminal");
     buttonFrame = findPart(frame, "button-feed");
     require(keyboard && keyboard->keyboard && !keyboard->keyboard->keys[25] &&
-                buttonFrame && buttonFrame->button && !buttonFrame->button->pressed,
-            "silent Wyrm input reset did not release the real terminal key and button");
+                buttonFrame && buttonFrame->button && !buttonFrame->button->pressed &&
+                controls.keyboardFocused(),
+            "Wyrm input cancellation did not release controls while preserving terminal focus");
 
     input.setKey(wyrm::core::Key::H, true);
     input.beginStep();
@@ -882,6 +896,25 @@ void testFocusResetAndGracefulRelease(char** argv) {
                 buttonFrame && buttonFrame->button && !buttonFrame->button->pressed &&
                 !controls.keyboardFocused(),
             "graceful close release did not clear live terminal key/button state");
+
+    input.setMouseButton(wyrm::core::MouseButton::Left, false);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    input.setMousePosition(buttonPixel);
+    input.setMouseButton(wyrm::core::MouseButton::Left, true);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    frame = refresh(session, state);
+    buttonFrame = findPart(frame, "button-feed");
+    require(buttonFrame && buttonFrame->button && buttonFrame->button->pressed,
+            "could not press the button before InputState cancellation");
+    input.cancel();
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    frame = refresh(session, state);
+    buttonFrame = findPart(frame, "button-feed");
+    require(buttonFrame && buttonFrame->button && !buttonFrame->button->pressed,
+            "InputState cancellation left a physical button stuck down");
 }
 
 void testSocketFocusResetAndGracefulRelease(char** argv) {
@@ -926,15 +959,16 @@ void testSocketFocusResetAndGracefulRelease(char** argv) {
         require(buttonFrame && buttonFrame->button && buttonFrame->button->pressed,
                 "socket Session did not relay the pet button-down");
 
-        input.reset();
+        input.cancel();
         input.beginStep();
         (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
         frame = session.poll();
         keyboard = findPart(frame, "keyboard-terminal");
         buttonFrame = findPart(frame, "button-feed");
         require(keyboard && keyboard->keyboard && !keyboard->keyboard->keys[25] &&
-                    buttonFrame && buttonFrame->button && !buttonFrame->button->pressed,
-                "focus-reset key/button release did not cross the socket connection");
+                    buttonFrame && buttonFrame->button && !buttonFrame->button->pressed &&
+                    controls.keyboardFocused(),
+                "focus-loss cancellation did not release socket inputs or preserve terminal focus");
 
         input.setKey(wyrm::core::Key::H, true);
         input.beginStep();

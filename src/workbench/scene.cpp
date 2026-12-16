@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 
 namespace bitling::workbench {
 namespace {
@@ -32,13 +33,6 @@ vec3 lensColor(std::string_view kind) {
     if (kind == "led_cyan") return {.006f, .65f, 1};
     if (kind == "led_white") return {1, .98f, .9f};
     return {1, .014f, .002f};
-}
-
-mat4 anchor(const wyrm::assets::ModelData& model, const char* name) {
-    const auto it = std::ranges::find(model.nodes, name, &wyrm::assets::ModelNode::name);
-    if (it == model.nodes.end()) throw std::runtime_error(model.source.string() + ": missing " + name);
-    const auto pose = sampleAnimation(model.skeleton, {}, 0);
-    return pose.nodeWorldMatrices.at(it - model.nodes.begin());
 }
 
 const sim::Board& substrate(const ViewState& state, const std::string& id) {
@@ -84,65 +78,39 @@ ImageData cuttingMat() {
     return image;
 }
 
-MaterialHandle displayMaterial(Renderer& renderer, std::span<const std::uint8_t> pages, bool scope) {
-    // Wyrm's sampler is linear-repeat. Expand the OLED cells before filtering and
-    // leave a hairline dark gutter, so neighboring pixels stay distinct up close.
-    constexpr int scale = 4;
-    ImageData image{128 * scale, 64 * scale};
-    image.rgba8.resize(image.width * image.height * 4);
-    auto pixel = image.rgba8.data();
-    for (unsigned v = 0; v < image.height; ++v) {
-        for (unsigned u = 0; u < image.width; ++u) {
-            const unsigned x = u / scale, y = v / scale;
+// One static aperture mask for the glass on every OLED. Only the emission
+// texture changes with the guest, at exactly one texel per addressable cell.
+ImageData oledGlass() {
+    constexpr unsigned pitch = 8;
+    ImageData mask{128 * pitch, 64 * pitch};
+    mask.rgba8.resize(mask.width * mask.height * 4, 255);
+    for (unsigned y = 0; y < mask.height; ++y)
+        for (unsigned x = 0; x < mask.width; ++x)
+            if (x % pitch == 0 || y % pitch == 0) mask.rgba8[(y * mask.width + x) * 4 + 3] = 115;
+    return mask;
+}
+
+void decodeOled(std::span<const std::uint8_t> pages, bool scope, std::uint8_t* pixel) {
+    for (unsigned y = 0; y < 64; ++y) {
+        for (unsigned x = 0; x < 128; ++x) {
             const bool lit = (pages[(y / 8) * 128 + x] >> (y % 8)) & 1;
-            const bool tick = scope && (u % (16 * scale) == 0 || v % (16 * scale) == 0);
-            const bool gutter = (u % scale == 0 || v % scale == 0);
-            // A dark border texel prevents light leaking to the opposite edge.
-            const bool edge = !u || !v || u + 1 == image.width || v + 1 == image.height;
-            const int value = lit ? (gutter ? 158 : 255) : (tick ? 4 : 0);
-            pixel[0] = pixel[1] = pixel[2] = edge ? 0 : value;
+            const bool tick = scope && (x % 16 == 0 || y % 16 == 0);
+            pixel[0] = pixel[1] = pixel[2] = lit ? 255 : tick ? 1 : 0;
             pixel[3] = 255;
             pixel += 4;
         }
     }
-    auto texture = renderer.createTexture(image);
-    const vec3 glow = scope ? vec3(.12f, 2.6f, 3.4f) : vec3(.4f, 2.2f, .92f);
-    return renderer.createMaterial({.baseColor = {.01f, .05f, .07f, 1}, .roughness = .28f,
-                                    .emissive = glow, .baseColorTexture = texture,
-                                    .emissiveTexture = texture});
 }
 
-MaterialHandle panelMaterial(Renderer& renderer, const PanelSnapshot& panel) {
-    // SPI sends the most significant byte first. Decode explicitly rather than
-    // aliasing as uint16_t, and replicate texels for Wyrm's linear sampler.
-    const auto w = panel.width, h = panel.height;
-    if (!w || !h || w > 320 || h > 240 || panel.framebuffer.size() != 2 * w * h)
-        throw std::invalid_argument("invalid RGB565 panel: " + panel.id);
-    ImageData image{w * 2, h * 2, {}, ImageColorSpace::SRGB};
-    image.rgba8.resize(image.width * image.height * 4);
-    const auto* src = panel.framebuffer.data();
-    for (unsigned y = 0; y < h; ++y) {
-        auto* row = image.rgba8.data() + 2 * y * image.width * 4;
-        for (unsigned x = 0; x < w; ++x, src += 2) {
-            const unsigned rgb = (unsigned(src[0]) << 8) | src[1];
-            auto* pixel = row + x * 8;
-            pixel[0] = (rgb >> 11) * 255 / 31;
-            pixel[1] = ((rgb >> 5) & 63) * 255 / 63;
-            pixel[2] = (rgb & 31) * 255 / 31;
-            pixel[3] = 255;
-            std::copy_n(pixel, 4, pixel + 4);
-        }
-        // Linear-repeat otherwise wraps column zero's text onto the far right.
-        std::fill_n(row, 4, 0);
-        std::fill_n(row + image.width * 4 - 4, 4, 0);
-        std::copy_n(row, image.width * 4, row + image.width * 4);
+void decodePanel(std::span<const std::uint8_t> bytes, std::uint8_t* pixel) {
+    // SPI sends the most significant byte first.
+    for (std::size_t i = 0; i < bytes.size(); i += 2, pixel += 4) {
+        const unsigned rgb = (unsigned(bytes[i]) << 8) | bytes[i + 1];
+        pixel[0] = (rgb >> 11) * 255 / 31;
+        pixel[1] = ((rgb >> 5) & 63) * 255 / 63;
+        pixel[2] = (rgb & 31) * 255 / 31;
+        pixel[3] = 255;
     }
-    std::fill_n(image.rgba8.begin(), image.width * 4, 0);
-    std::fill_n(image.rgba8.end() - image.width * 4, image.width * 4, 0);
-    const auto texture = renderer.createTexture(image);
-    return renderer.createMaterial({.baseColor = {.05f, .05f, .05f, 1}, .roughness = .62f,
-                                    .emissive = vec3(1.65f), .baseColorTexture = texture,
-                                    .emissiveTexture = texture});
 }
 
 // A soft ribbon of flux vapor on the same Blender plane as the mat.
@@ -161,7 +129,7 @@ SceneObject vapor(Renderer& renderer, MeshData plane) {
     auto material = renderer.createMaterial({.emissive = {.2f, .23f, .28f},
                                              .baseColorTexture = renderer.createTexture(image),
                                              .alphaMode = AlphaMode::Blend});
-    return {renderer.createMesh(plane), material};
+    return {.mesh = renderer.createMesh(plane), .material = material, .castShadow = false};
 }
 
 struct Cable {
@@ -236,18 +204,20 @@ struct SceneView::Impl {
     vec3 cableOut{};
     SceneObject smoke;
     MeshHandle straight;
-    MaterialHandle glass, smokedGlass, off, flash, copper;
+    MaterialHandle glass, smokedGlass, off, lit, flash, copper;
     std::array<MaterialHandle, 3> insulation;
+    TextureHandle apertures;
+    ImageData upload;
+    enum class Display { Oled, Scope, Panel };
     struct Screen {
-        std::vector<std::uint8_t> previous;
+        TextureHandle texture;
         MaterialHandle material;
-        bool scope = false;
-        unsigned panelWidth = 0;
+        std::vector<std::uint8_t> previous;
+        Display style{};
+        unsigned width = 0, height = 0;
     };
     std::map<std::string, Screen> screens;
     struct Lamp {
-        vec3 emission{};
-        MaterialHandle material;
         std::uint64_t events = 0;
         std::uint64_t start = 0;
     };
@@ -263,20 +233,35 @@ struct SceneView::Impl {
     Impl(Renderer& r, const std::filesystem::path& directory) : renderer(r) {
         auto load = [&](const std::string& id, bool component) {
             auto model = wyrm::assets::loadGlb(directory / (id + ".glb"));
+            auto uploaded = wyrm::assets::uploadModel(r, model);
+            auto anchor = [&](const char* name) {
+                const auto node = uploaded.findNode(name);
+                if (!node) throw std::runtime_error(model.source.string() + ": missing " + name);
+                return uploaded.restNodeWorldMatrices.at(*node);
+            };
             if (component) {
                 // Cache the authored terminal centers once. Preview placement
                 // and rotation then use the same transform as the model.
                 auto& pins = contacts[id];
-                const auto pose = sampleAnimation(model.skeleton, {}, 0);
-                for (std::size_t i = 0; i < model.nodes.size(); ++i)
-                    if (model.nodes[i].name.starts_with("pin_"))
-                        pins.emplace_back(pose.nodeWorldMatrices.at(i)[3]);
+                for (std::size_t i = 0; i < uploaded.nodeNames.size(); ++i)
+                    if (uploaded.nodeNames[i].starts_with("pin_"))
+                        pins.emplace_back(uploaded.restNodeWorldMatrices.at(i)[3]);
             }
-            if (id == "mat") smoke = vapor(r, model.primitives.at(0).mesh);
+            if (id == "mat") smoke = vapor(r, std::move(model.primitives.at(0).mesh));
             if (id.ends_with("_case") || id.ends_with("_tray"))
-                caseMount[id] = glm::inverse(anchor(model, "board_mount"));
-            if (id == "jumper") cableOut = vec3(anchor(model, "cable_out")[3]);
-            kit[id] = wyrm::assets::uploadModel(r, model).objects;
+                caseMount[id] = glm::inverse(anchor("board_mount"));
+            if (id == "jumper") cableOut = vec3(anchor("cable_out")[3]);
+            if (id == "oled") {
+                // Custom kits need the display anchor, not a particular glass finish.
+                for (std::size_t i = 0; i < uploaded.bindings.size(); ++i) {
+                    const auto index = uploaded.bindings[i].material;
+                    if (index < uploaded.materialNames.size() && uploaded.materialNames[index] == "OLED edge") {
+                        off = uploaded.objects[i].material;
+                        break;
+                    }
+                }
+            }
+            kit[id] = std::move(uploaded.objects);
         };
         // Only the built-in catalog, assembly components and bench props are
         // file names. Imported layouts merely select already uploaded models.
@@ -287,12 +272,18 @@ struct SceneView::Impl {
                         "scope_case", "synth_case", "pet_case", "terminal_case", "radio_case", "motherboard_tray"})
             load(id, false);
         auto mat = r.createMaterial({.roughness = .94f, .baseColorTexture = r.createTexture(cuttingMat())});
-        for (auto& part : kit.at("mat")) part.material = mat;
+        for (auto& part : kit.at("mat")) {
+            part.material = mat;
+            part.castShadow = false;
+        }
         glass = r.createMaterial({.baseColor = {.25f, .65f, .74f, .18f}, .roughness = .23f,
                                   .alphaMode = AlphaMode::Blend, .doubleSided = false});
         smokedGlass = r.createMaterial({.baseColor = {.04f, .12f, .15f, .55f}, .roughness = .35f,
                                         .alphaMode = AlphaMode::Blend, .doubleSided = false});
-        off = r.createMaterial({.baseColor = {.004f, .009f, .012f, 1}, .roughness = .28f});
+        if (!off) off = r.createMaterial({.baseColor = {.004f, .009f, .012f, 1}, .roughness = .28f});
+        lit = r.createMaterial({.baseColor = {.03f, .03f, .03f, 1}, .roughness = .22f,
+                                .emissive = vec3(12.8f)});
+        apertures = r.createTexture(oledGlass());
         flash = r.createMaterial({.emissive = {20, 8, 1.5f}});
         copper = r.createMaterial({.baseColor = {.94f, .32f, .08f, 1}, .metallic = .8f, .roughness = .3f});
         straight = r.createMesh(sweep({{}, {1, 0, 0}, {}, {}}, true));
@@ -340,7 +331,7 @@ struct SceneView::Impl {
     }
 
     void plume(vec3 origin, float age, float size, float drift);
-    void illuminate(SceneObject& draw, Lamp& lamp, vec3 radiance);
+    void illuminate(SceneObject& draw, vec3 radiance);
     float driveLed(SceneObject& draw, const daemon::PartFrame& frame, bool powered,
                    std::uint64_t sampleIndex);
     MaterialHandle display(const daemon::PartFrame& frame, bool scope);
@@ -348,19 +339,12 @@ struct SceneView::Impl {
     const wyrm::Scene& update(const ViewState& state);
 };
 
-void SceneView::Impl::illuminate(SceneObject& draw, Lamp& lamp, vec3 radiance) {
-    // Material handles are immutable. Cache only the last visible level per
-    // lens; changes smaller than one color step need no new material.
-    radiance = glm::round(radiance * 255.f) / 255.f;
+void SceneView::Impl::illuminate(SceneObject& draw, vec3 radiance) {
     const float strength = std::max({radiance.r, radiance.g, radiance.b});
     if (strength <= 0) return;
     const auto color = radiance / strength;
-    if (!lamp.material || lamp.emission != radiance) {
-        lamp.emission = radiance;
-        lamp.material = renderer.createMaterial({.baseColor = glm::vec4(color, 1), .roughness = .22f,
-                                                  .emissive = 12.8f * radiance});
-    }
-    draw.material = lamp.material;
+    draw.material = lit;
+    draw.emissiveMultiplier = radiance;
     scene.lighting.pointLights.push_back({vec3(draw.transform[3]), color, 17 * strength, .088f, .057f});
 }
 
@@ -394,7 +378,7 @@ float SceneView::Impl::driveLed(SceneObject& draw, const daemon::PartFrame& fram
         draw.material = flash;
         scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {1, .39f, .08f}, 16, .18f, .115f});
     } else if (powered) {
-        illuminate(draw, lamp, radiance);
+        illuminate(draw, radiance);
     }
     return age;
 }
@@ -411,20 +395,54 @@ void SceneView::Impl::plume(vec3 origin, float age, float size, float drift) {
 }
 
 MaterialHandle SceneView::Impl::display(const daemon::PartFrame& frame, bool scope) {
-    auto& screen = screens[frame.id];
+    std::span<const std::uint8_t> pixels;
+    unsigned width = 128, height = 64;
+    Display style = scope ? Display::Scope : Display::Oled;
     if (frame.panel) {
         const auto& panel = *frame.panel;
         if (!panel.frame_count) return off;
-        // A panel delta may have arrived while the board was hidden or off.
-        // Compare against the last upload, not just the last network packet.
-        if (!screen.material || screen.panelWidth != panel.width || screen.previous != panel.framebuffer) {
-            screen = {panel.framebuffer, panelMaterial(renderer, panel), false, panel.width};
-        }
+        pixels = panel.framebuffer;
+        width = panel.width;
+        height = panel.height;
+        style = Display::Panel;
+        if (!width || !height || std::max(width, height) > 320 || std::min(width, height) > 240 ||
+            pixels.size() != 2 * width * height)
+            throw std::invalid_argument("invalid RGB565 panel: " + panel.id);
     } else if (frame.display) {
-        const auto& pixels = frame.display->framebuffer;
-        if (!screen.material || screen.scope != scope || !std::ranges::equal(screen.previous, pixels))
-            screen = {{pixels.begin(), pixels.end()}, displayMaterial(renderer, pixels, scope), scope};
+        pixels = frame.display->framebuffer;
     } else return off;
+
+    // A delta may have arrived while the board was hidden or off. Compare
+    // against the actual upload, including a possible change of row stride.
+    auto& screen = screens[frame.id];
+    const bool replace = screen.style != style || screen.width != width || screen.height != height;
+    if (!replace && std::ranges::equal(screen.previous, pixels)) return screen.material;
+    upload.width = width;
+    upload.height = height;
+    upload.rgba8.resize(width * height * 4);
+    if (frame.panel) decodePanel(pixels, upload.rgba8.data());
+    else decodeOled(pixels, scope, upload.rgba8.data());
+    if (replace) {
+        upload.colorSpace = frame.panel ? ImageColorSpace::SRGB : ImageColorSpace::Linear;
+        // At desk distance the RGB565 displays are smaller than their native
+        // resolution; without mipmaps whole strokes of the terminal disappear.
+        auto texture = renderer.createTexture(upload, {.filter = TextureFilter::Nearest,
+                                                       .addressMode = TextureAddressMode::ClampToEdge,
+                                                       .generateMipmaps = frame.panel.has_value()});
+        MaterialDesc material;
+        if (frame.panel) {
+            material = {.baseColor = {.05f, .05f, .05f, 1}, .roughness = .62f,
+                        .emissive = vec3(1.65f), .baseColorTexture = texture, .emissiveTexture = texture};
+        } else {
+            material = {.baseColor = {.001f, .003f, .005f, 1}, .roughness = .28f,
+                        .emissive = scope ? vec3(.12f, 2.6f, 3.4f) : vec3(.4f, 2.2f, .92f),
+                        .baseColorTexture = apertures, .emissiveTexture = texture, .alphaMode = AlphaMode::Blend};
+        }
+        screen = {texture, renderer.createMaterial(material), {}, style, width, height};
+    } else {
+        renderer.updateTexture(screen.texture, upload.rgba8);
+    }
+    screen.previous.assign(pixels.begin(), pixels.end());
     return screen.material;
 }
 
@@ -453,9 +471,11 @@ void SceneView::Impl::component(const ViewState& state, const sim::Part& part, b
         }
         if (preview) {
             draw.material = glass;
+            draw.castShadow = false;
         } else if (draw.name == "display_0") {
             const bool scope = board.assembly == "scope_case";
             draw.material = board.powered && frame ? display(*frame, scope) : off;
+            draw.castShadow = false;
         } else if (frame && frame->keyboard && draw.name.starts_with("ctrl_btn_")) {
             const auto* last = draw.name.data() + draw.name.size();
             unsigned key = 0;
@@ -476,7 +496,7 @@ void SceneView::Impl::component(const ViewState& state, const sim::Part& part, b
                 draw.material = off;
                 if (frame && frame->etherSense) {
                     const float level = std::clamp(frame->etherSense->voltage / 3.3f, 0.f, 1.f);
-                    illuminate(draw, lamps[part.id], vec3(.04f, 1, .88f) * level);
+                    illuminate(draw, vec3(.04f, 1, .88f) * level);
                 }
             } else if (frame && frame->entangledPin) {
                 const float level = std::clamp(frame->entangledPin->voltage / 3.3f, 0.f, 1.f);
@@ -524,7 +544,10 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
         if (view.caseMode == CaseMode::Off || !caseMount.contains(board.shellAsset)) continue;
         const auto pose = view.pose * worldPose(board.shellTransform) * caseMount.at(board.shellAsset);
         for (auto& draw : place(board.shellAsset, pose)) {
-            if (view.caseMode == CaseMode::XRay) draw.material = draw.name == "shell" ? glass : smokedGlass;
+            if (view.caseMode == CaseMode::XRay) {
+                draw.material = draw.name == "shell" ? glass : smokedGlass;
+                draw.castShadow = false;
+            }
             draw.name = board.id + "/" + draw.name;
         }
     }
@@ -625,7 +648,10 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
             scene.lighting.pointLights.push_back(
                 {vec3(pose[3] + pose[1] * .019f), {1, .3f, .04f}, .85f, .055f, .019f});
         } else if (state.tool == Tool::Probe && state.probe != p) {
-            for (auto& draw : place("probe", tip)) draw.material = glass;
+            for (auto& draw : place("probe", tip)) {
+                draw.material = glass;
+                draw.castShadow = false;
+            }
         }
         if (state.tool == Tool::Place && state.previewComponent && contacts.contains(state.previewComponent->kind)) {
             const auto& part = *state.previewComponent;

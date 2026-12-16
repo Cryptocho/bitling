@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -51,14 +52,20 @@ struct ToolbarResult final {
     std::string_view shell{}; // Borrowed from shellOptions for SelectShell.
     std::string_view channel{}; // For SelectChannel; copy before the next update().
     bool keyboardCaptured = false; // Do not route these keystrokes to the bench or guest.
+    std::optional<wyrm::core::TextInputArea> textInputArea;
 };
 
 class Toolbar final {
 public:
-    using ReadClipboard = const char* (*)();
+    using ReadClipboard = std::function<std::string()>;
+    using WriteClipboard = std::function<void(std::string_view)>;
     explicit Toolbar(wyrm::graphics::Device& device,
                      const std::optional<std::filesystem::path>& font = std::nullopt,
-                     ReadClipboard readClipboard = nullptr);
+                     ReadClipboard readClipboard = {},
+                     WriteClipboard writeClipboard = {});
+    [[nodiscard]] const std::optional<std::filesystem::path>& chineseFontPath() const noexcept {
+        return chineseFontPath_;
+    }
     [[nodiscard]] ToolbarResult update(const wyrm::core::InputState& input,
                                        wyrm::core::Extent2D viewport, float dt,
                                        const ToolbarState& state);
@@ -66,29 +73,20 @@ public:
 
 private:
     struct Choice;
-    struct ExtraLabel {
-        std::string id;
-        std::string text;
-        float offset;
-        wyrm::render2d::Color color;
-    };
-    wyrm::render2d::Font& labelFont(std::string_view text);
     void button(std::string_view id, std::string_view label, wyrm::ui::ButtonStyle style, float scale);
     void pickerRows(float width, std::span<const Choice> choices, bool tabs);
-    void editChannel(const wyrm::core::InputState& input);
 
+    std::optional<std::filesystem::path> chineseFontPath_;
     wyrm::render2d::Font font_;
     wyrm::ui::Context ui_;
     bool chinese_;
-    std::optional<wyrm::render2d::Font> fallback_;
-    std::vector<ExtraLabel> fallbackLabels_;
     bool dragging_ = false;
     bool showKeys_ = false;
     bool powered_ = false;
     bool notice_ = false;
     std::string_view tray_; // Empty, a part group, "shells", or "channels".
-    ReadClipboard readClipboard_;
     std::string channelName_;
+    bool preeditActive_ = false;
     std::string hint_;
     wyrm::render2d::Rect hintBox_;
 };
