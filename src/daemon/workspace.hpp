@@ -9,6 +9,7 @@
 
 #include <sim/circuit.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -34,6 +35,7 @@ struct WorkspaceOptions final {
     std::vector<std::string> hostUartBoards;
     std::vector<HostSocketOptIn> hostSockets;
     std::optional<HostRfPeerConfig> hostRfPeer;
+    std::optional<EntangledChannelPeerConfig> hostEntangledPeer;
     bool demo = false;
     bool living = false;
     std::filesystem::path firmwareDirectory;
@@ -99,8 +101,12 @@ private:
     void pumpHostUartsLocked();
     void pumpHostSocketsLocked();
     void pumpHostRfPeerLocked();
+    void receiveHostEntangledPeerLocked();
+    void pumpHostEntangledPeerLocked();
     void stepLocked(std::uint32_t quanta);
     void updateGuestPersistenceLocked();
+    bool updateLedFaultsLocked();
+    void restoreLedFaultsLocked();
     void updateDebugExecutionLocked();
     std::uint64_t chronoSecondsLocked(std::string_view id = {}) const;
     std::uint64_t chronoEpochSecondsLocked(std::string_view id = {}) const;
@@ -113,6 +119,9 @@ private:
     sim::Circuit circuit_;
     std::map<std::string, std::vector<std::uint8_t>, std::less<>> firmwareImages_;
     std::map<std::string, std::uint32_t, std::less<>> persistedFlashDataWords_;
+    std::set<std::string, std::less<>> burnedLeds_;
+    std::map<std::string, std::array<bool, 3>, std::less<>>
+        burnedRgbLedChannels_;
     std::set<std::string, std::less<>> debuggerRunning_;
     std::map<std::string, std::shared_ptr<HostUart>, std::less<>> hostUarts_;
     std::set<std::string, std::less<>> hostUartOptIns_;
@@ -123,6 +132,8 @@ private:
     std::optional<HostRfPeerConfig> hostRfPeerSettings_;
     HostRfPeer hostRfPeer_;
     std::deque<RfAirFrame> hostRfTxQueue_;
+    std::optional<EntangledChannelPeerConfig> hostEntangledPeerSettings_;
+    EntangledChannelPeer hostEntangledPeer_;
     std::uint64_t quanta_ = 0;
     std::uint64_t layoutRevision_ = 0;
     std::uint64_t lastCheckpointEpoch_ = 0;

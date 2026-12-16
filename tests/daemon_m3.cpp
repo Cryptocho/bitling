@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -64,12 +65,20 @@ private:
     std::filesystem::path path_;
 };
 
-pid_t launch(const std::vector<std::string>& arguments) {
+pid_t launch(const std::vector<std::string>& arguments, bool quiet = false) {
     const pid_t pid = ::fork();
     if (pid < 0) {
         throw std::runtime_error("fork failed");
     }
     if (pid == 0) {
+        if (quiet) {
+            const int sink = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+            if (sink >= 0) {
+                (void)::dup2(sink, STDOUT_FILENO);
+                (void)::dup2(sink, STDERR_FILENO);
+                ::close(sink);
+            }
+        }
         std::vector<char*> argv;
         argv.reserve(arguments.size() + 1);
         for (const std::string& argument : arguments) {
@@ -88,7 +97,7 @@ void waitForExit(pid_t pid) {
         const pid_t result = ::waitpid(pid, &status, WNOHANG);
         if (result == pid) {
             require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-                    "bitlingd exited unsuccessfully");
+                    "child process exited unsuccessfully");
             return;
         }
         if (result < 0) {
@@ -98,7 +107,26 @@ void waitForExit(pid_t pid) {
     }
     (void)::kill(pid, SIGKILL);
     (void)::waitpid(pid, &status, 0);
-    throw std::runtime_error("bitlingd did not stop");
+    throw std::runtime_error("child process did not stop");
+}
+
+void waitForFailure(pid_t pid) {
+    int status = 0;
+    for (int attempt = 0; attempt < 3'000; ++attempt) {
+        const pid_t result = ::waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            require(WIFEXITED(status) && WEXITSTATUS(status) != 0,
+                    "expected startup validation to fail");
+            return;
+        }
+        if (result < 0) {
+            throw std::runtime_error("waitpid failed");
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+    (void)::kill(pid, SIGKILL);
+    (void)::waitpid(pid, &status, 0);
+    throw std::runtime_error("expected failed startup did not exit");
 }
 
 class DaemonProcess final {
@@ -207,6 +235,40 @@ int connectTcp(std::uint16_t port) {
     return fd;
 }
 
+std::uint16_t freeLoopbackUdpPort() {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    require(fd >= 0, "could not allocate UDP test socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&address),
+               sizeof(address)) < 0) {
+        const int error = errno;
+        ::close(fd);
+        throw std::runtime_error("could not bind UDP test socket: " +
+                                 std::string(std::strerror(error)));
+    }
+    socklen_t size = sizeof(address);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) < 0) {
+        const int error = errno;
+        ::close(fd);
+        throw std::runtime_error("could not inspect UDP test port: " +
+                                 std::string(std::strerror(error)));
+    }
+    const std::uint16_t port = ntohs(address.sin_port);
+    ::close(fd);
+    return port;
+}
+
+void runCtl(const std::string& ctlPath,
+            const std::filesystem::path& socket,
+            std::vector<std::string> arguments) {
+    arguments.insert(arguments.begin(), {"--socket", socket.string()});
+    arguments.insert(arguments.begin(), ctlPath);
+    waitForExit(launch(arguments, true));
+}
+
 void writeAll(int fd, std::string_view text) {
     std::size_t offset = 0;
     while (offset < text.size()) {
@@ -218,6 +280,28 @@ void writeAll(int fd, std::string_view text) {
         require(count > 0, "could not write host socket stream");
         offset += static_cast<std::size_t>(count);
     }
+}
+
+std::string panelPixels(const json& frame, std::string_view id) {
+    for (const auto& part : frame.at("parts")) {
+        if (part.at("id") != id || part.at("panel").is_null()) {
+            continue;
+        }
+        const json& panel = part.at("panel");
+        if (panel.contains("framebuffer_base64")) {
+            return panel.at("framebuffer_base64").get<std::string>();
+        }
+    }
+    throw std::runtime_error("frame omitted panel pixels: " + std::string(id));
+}
+
+json partFrame(const json& frame, std::string_view id) {
+    for (const auto& part : frame.at("parts")) {
+        if (part.at("id") == id) {
+            return part;
+        }
+    }
+    throw std::runtime_error("frame omitted part: " + std::string(id));
 }
 
 std::string readAvailable(int fd) {
@@ -602,16 +686,501 @@ void testRealtimeLivingDeskKeyboard(const std::string& daemonPath,
     stopDaemon(client, daemon);
 }
 
+void testBoardConfiguration(const std::string& daemonPath,
+                            const std::string& ctlPath,
+                            const std::filesystem::path& root) {
+    const auto workspace = root / "board-config-workspace";
+    const auto socket = workspace / "bitling.sock";
+    {
+        DaemonProcess daemon = startDaemon(daemonPath, workspace, socket);
+        bitling::daemon::Client client(socket);
+        runCtl(ctlPath, socket,
+               {"board", "add", "socmem", "BL-SOC1",
+                "--perfboard-36x24", "--soc-ram-mib", "4"});
+        runCtl(ctlPath, socket, {"board", "add", "pet", "BL-M0"});
+        runCtl(ctlPath, socket, {"board", "shell", "pet", "pet_case"});
+        const json boards = call(client, "board.list");
+        bool configured = false;
+        for (const auto& board : boards) {
+            if (board.at("id") == "socmem") {
+                configured = board.at("substrate_asset") == "perfboard_36x24" &&
+                             board.at("grid_width") == 36 &&
+                             board.at("grid_height") == 24 &&
+                             board.at("soc_ram_bytes") == 4U * 1024U * 1024U;
+            }
+        }
+        require(configured,
+                "CLI board add did not expose 36x24 perfboard and SOC RAM");
+        require(call(client, "board.inspect", {{"id", "pet"}})
+                    .at("shell_asset") == "pet_case",
+                "board shell mount was not reflected in readback");
+        const json frame =
+            call(client, "workbench.frame", {{"layout_revision", 0}});
+        require(std::any_of(frame.at("compatible_shells").at("pet").begin(),
+                            frame.at("compatible_shells").at("pet").end(),
+                            [](const json& shell) {
+                                return shell == "pet_case";
+                            }),
+                "Frame omitted board-compatible shell choices");
+        stopDaemon(client, daemon);
+    }
+    {
+        DaemonProcess daemon = startDaemon(daemonPath, workspace, socket);
+        bitling::daemon::Client client(socket);
+        const json boards = call(client, "board.list");
+        bool configured = false;
+        for (const auto& board : boards) {
+            if (board.at("id") == "socmem") {
+                configured = board.at("substrate_asset") == "perfboard_36x24" &&
+                             board.at("grid_width") == 36 &&
+                             board.at("grid_height") == 24 &&
+                             board.at("soc_ram_bytes") == 4U * 1024U * 1024U;
+            }
+        }
+        require(configured,
+                "perfboard dimensions or SOC RAM did not survive restart");
+        require(call(client, "board.inspect", {{"id", "pet"}})
+                    .at("shell_asset") == "pet_case",
+                "board shell state did not survive restart");
+        runCtl(ctlPath, socket, {"board", "shell", "pet", "none"});
+        require(call(client, "board.inspect", {{"id", "pet"}})
+                    .at("shell_asset") == "",
+                "board shell removal did not update persistent layout");
+        stopDaemon(client, daemon);
+    }
+}
+
+void testStartupFailureRetry(const std::string& daemonPath,
+                             const std::filesystem::path& root) {
+    const auto checkRetry =
+        [&](std::string_view preset, std::size_t expectedBoards) {
+            const auto workspace =
+                root / ("startup-retry-" + std::string(preset.substr(2)));
+            const auto socket = workspace / "bitling.sock";
+            const pid_t failed = launch(
+                {daemonPath, "--workspace", workspace.string(), "--socket",
+                 socket.string(), std::string(preset), "--host-socket",
+                 "missing=tcp:127.0.0.1:0", "--fixed-step"},
+                true);
+            waitForFailure(failed);
+            require(!std::filesystem::exists(workspace / "boards") &&
+                        !std::filesystem::exists(workspace / "desk.json"),
+                    "failed preset startup left partial workspace state");
+
+            DaemonProcess daemon =
+                startDaemon(daemonPath, workspace, socket,
+                            {std::string(preset)});
+            bitling::daemon::Client client(socket);
+            require(call(client, "board.list").size() == expectedBoards,
+                    "valid preset retry did not initialize the workspace");
+            stopDaemon(client, daemon);
+        };
+    checkRetry("--living", 6);
+    checkRetry("--demo", 4);
+}
+
+void testLedFaultPersistence(const std::string& daemonPath,
+                             const std::string& ctlPath,
+                             const std::filesystem::path& root) {
+    const auto workspace = root / "led-fault-workspace";
+    const auto socket = workspace / "bitling.sock";
+    DaemonProcess daemon = startDaemon(daemonPath, workspace, socket);
+    bitling::daemon::Client client(socket);
+    runCtl(ctlPath, socket, {"board", "add", "ledboard", "BL-M0"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "mono", "led_green", "--board",
+            "ledboard"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "rgb", "led_rgb", "--board", "ledboard"});
+    runCtl(ctlPath, socket,
+           {"wire", "mono", "A", "ledboard", "VCC"});
+    runCtl(ctlPath, socket,
+           {"wire", "mono", "B", "ledboard", "GND"});
+    runCtl(ctlPath, socket,
+           {"wire", "rgb", "R", "ledboard", "VCC"});
+    runCtl(ctlPath, socket,
+           {"wire", "rgb", "K", "ledboard", "GND"});
+    (void)call(client, "step", {{"quanta", 8}});
+    const json burnedFrame =
+        call(client, "workbench.frame", {{"layout_revision", 0}});
+    const json burnedMono = partFrame(burnedFrame, "mono").at("led");
+    const json burnedRgb = partFrame(burnedFrame, "rgb").at("rgb_led");
+    require(burnedMono.at("fault") == "overcurrent" &&
+                burnedMono.at("smoke_events").get<std::uint64_t>() > 0 &&
+                burnedRgb.at("faulted").at(0).get<bool>(),
+            "direct LED overcurrent did not burn mono and RGB channels");
+
+    runCtl(ctlPath, socket,
+           {"disconnect", "mono", "B", "ledboard", "GND"});
+    runCtl(ctlPath, socket,
+           {"disconnect", "rgb", "K", "ledboard", "GND"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "mono-limit", "resistor_1k", "--board",
+            "ledboard"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "rgb-limit", "resistor_1k", "--board",
+            "ledboard"});
+    runCtl(ctlPath, socket,
+           {"wire", "mono", "B", "mono-limit", "A"});
+    runCtl(ctlPath, socket,
+           {"wire", "mono-limit", "B", "ledboard", "GND"});
+    runCtl(ctlPath, socket,
+           {"wire", "rgb", "K", "rgb-limit", "A"});
+    runCtl(ctlPath, socket,
+           {"wire", "rgb-limit", "B", "ledboard", "GND"});
+    (void)call(client, "step", {{"quanta", 8}});
+    const json repairedMonoFrame =
+        call(client, "workbench.frame", {{"layout_revision", 0}});
+    require(partFrame(repairedMonoFrame, "mono")
+                    .at("led")
+                    .at("fault") == "overcurrent" &&
+                partFrame(repairedMonoFrame, "rgb")
+                    .at("rgb_led")
+                    .at("faulted")
+                    .at(0)
+                    .get<bool>(),
+            "adding series resistance repaired an already-burned LED");
+
+    stopDaemon(client, daemon);
+    DaemonProcess restarted = startDaemon(daemonPath, workspace, socket);
+    bitling::daemon::Client reloaded(socket);
+    const json restoredFrame =
+        call(reloaded, "workbench.frame", {{"layout_revision", 0}});
+    const json restoredMono = partFrame(restoredFrame, "mono").at("led");
+    const json restoredRgb = partFrame(restoredFrame, "rgb").at("rgb_led");
+    require(restoredMono.at("fault") == "overcurrent" &&
+                !restoredMono.at("lit").get<bool>() &&
+                restoredMono.at("current_ma").get<float>() == 0.0F &&
+                restoredMono.at("smoke_events").get<std::uint64_t>() == 0 &&
+                restoredRgb.at("faulted").at(0).get<bool>() &&
+                !restoredRgb.at("faulted").at(1).get<bool>() &&
+                !restoredRgb.at("faulted").at(2).get<bool>(),
+            "burned LED/RGB channel or smoke state did not restore safely");
+
+    runCtl(ctlPath, socket, {"component", "remove", "mono"});
+    runCtl(ctlPath, socket, {"component", "remove", "rgb"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "mono", "led_green", "--board",
+            "ledboard"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "rgb", "led_rgb", "--board", "ledboard"});
+    runCtl(ctlPath, socket,
+           {"wire", "mono", "A", "ledboard", "VCC"});
+    runCtl(ctlPath, socket,
+           {"wire", "mono", "B", "mono-limit", "A"});
+    runCtl(ctlPath, socket,
+           {"wire", "rgb", "R", "ledboard", "VCC"});
+    runCtl(ctlPath, socket,
+           {"wire", "rgb", "K", "rgb-limit", "A"});
+    (void)call(reloaded, "step", {{"quanta", 8}});
+    const json replacedFrame =
+        call(reloaded, "workbench.frame", {{"layout_revision", 0}});
+    const json replacedMono = partFrame(replacedFrame, "mono").at("led");
+    const json replacedRgb = partFrame(replacedFrame, "rgb").at("rgb_led");
+    require(replacedMono.at("fault").is_null() &&
+                replacedMono.at("lit").get<bool>() &&
+                !replacedRgb.at("faulted").at(0).get<bool>() &&
+                replacedRgb.at("brightness").at(0).get<float>() > 0.0F,
+            "replacing the LED did not restore a healthy component");
+    stopDaemon(reloaded, restarted);
+}
+
+void testCatalogAudioAndEntangledChannels(
+    const std::string& daemonPath, const std::string& ctlPath,
+    const std::filesystem::path& root) {
+    const auto workspace = root / "catalog-workspace";
+    const auto socket = workspace / "bitling.sock";
+    DaemonProcess daemon = startDaemon(daemonPath, workspace, socket);
+    bitling::daemon::Client client(socket);
+    runCtl(ctlPath, socket, {"board", "add", "pet", "BL-M0"});
+    runCtl(ctlPath, socket, {"board", "add", "audio", "BL-DSP1"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "jack-main", "host_audio_out", "--board",
+            "audio"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "entangled-a", "entangled_pin",
+            "alpha 桌", "--board", "pet"});
+    runCtl(ctlPath, socket,
+           {"component", "add", "entangled-b", "entangled_pin",
+            "alpha 桌", "--board", "audio"});
+    (void)call(client, "step", {{"quanta", 64}});
+    const json frame = call(
+        client, "workbench.frame",
+        {{"layout_revision", 0}, {"audio_since", 0}});
+    bool audioSource = false;
+    bool audioBlock = false;
+    for (const auto& source : frame.at("audio_sources")) {
+        audioSource = audioSource || source.at("id") == "jack-main";
+    }
+    for (const auto& block : frame.at("audio_blocks")) {
+        audioBlock = audioBlock || block.at("source") == "jack-main";
+    }
+    require(audioSource && audioBlock,
+            "host_audio_out did not use the existing frame audio contract");
+    require(std::any_of(frame.at("named_channels").begin(),
+                        frame.at("named_channels").end(),
+                        [](const json& channel) {
+                            return channel == "alpha 桌";
+                        }),
+            "entangled channel name was not exposed in the Frame catalog");
+
+    runCtl(ctlPath, socket,
+           {"component", "channel", "entangled-b", "β workbench channel"});
+    const json changed = call(
+        client, "workbench.frame",
+        {{"layout_revision", 0}, {"audio_since", 0}});
+    bool newChannel = false;
+    for (const auto& channel : changed.at("named_channels")) {
+        newChannel = newChannel || channel == "β workbench channel";
+    }
+    require(newChannel,
+            "channel command did not update Layout/Frame with UTF-8 name");
+    const json invalid = call(
+        client, "workbench.command",
+        {{"type", "channel"}, {"id", "entangled-b"},
+         {"channel_id", " \t"}});
+    require(!invalid.at("applied").get<bool>(),
+            "blank entangled channel name was accepted");
+
+    stopDaemon(client, daemon);
+    DaemonProcess restarted = startDaemon(daemonPath, workspace, socket);
+    bitling::daemon::Client reloaded(socket);
+    bool audioPersisted = false;
+    bool channelPersisted = false;
+    for (const auto& part : call(reloaded, "component.list")) {
+        if (part.at("id") == "jack-main") {
+            audioPersisted = part.at("type") == "host_audio_out";
+        } else if (part.at("id") == "entangled-b") {
+            channelPersisted =
+                part.at("channel_id") == "β workbench channel";
+        }
+    }
+    require(audioPersisted && channelPersisted,
+            "audio or entangled component config did not survive restart");
+    stopDaemon(reloaded, restarted);
+}
+
+void testHostRfPeerWorkspaces(const std::string& daemonPath,
+                              const std::filesystem::path& root) {
+    const auto workspaceA = root / "rf-peer-a";
+    const auto workspaceB = root / "rf-peer-b";
+    const auto socketA = workspaceA / "bitling.sock";
+    const auto socketB = workspaceB / "bitling.sock";
+    std::uint16_t portA = freeLoopbackUdpPort();
+    std::uint16_t portB = freeLoopbackUdpPort();
+    while (portA == portB) {
+        portB = freeLoopbackUdpPort();
+    }
+    const std::string endpointA =
+        "127.0.0.1:" + std::to_string(portA) + "=127.0.0.1:" +
+        std::to_string(portB);
+    const std::string endpointB =
+        "127.0.0.1:" + std::to_string(portB) + "=127.0.0.1:" +
+        std::to_string(portA);
+
+    DaemonProcess daemonA = startDaemon(
+        daemonPath, workspaceA, socketA,
+        {"--living", "--host-rf-peer", endpointA});
+    DaemonProcess daemonB = startDaemon(
+        daemonPath, workspaceB, socketB,
+        {"--living", "--host-rf-peer", endpointB});
+    bitling::daemon::Client a(socketA);
+    bitling::daemon::Client b(socketB);
+    const json statusA = call(a, "host_rf_peer.status");
+    const json statusB = call(b, "host_rf_peer.status");
+    require(statusA.at("active").get<bool>() &&
+                statusB.at("active").get<bool>() &&
+                statusA.at("bound_port") == portA &&
+                statusB.at("bound_port") == portB,
+            "two explicitly authorized loopback RF peers did not bind");
+
+    (void)call(b, "board.power",
+               {{"id", "motherboard"}, {"powered", false}});
+    (void)call(b, "step", {{"quanta", 128}});
+    const json radioBefore =
+        call(b, "workbench.frame", {{"layout_revision", 0}});
+    const std::string radioPixelsBefore =
+        panelPixels(radioBefore, "radio-tft");
+
+    (void)call(a, "step", {{"quanta", 800}});
+    const json radioAfterLocalTx =
+        call(a, "workbench.frame", {{"layout_revision", 0}});
+    const std::string senderPixels =
+        panelPixels(radioAfterLocalTx, "radio-tft");
+
+    (void)call(b, "step", {{"quanta", 800}});
+    const json radioAfterPeer =
+        call(b, "workbench.frame", {{"layout_revision", 0}});
+    const std::string radioPixelsAfter =
+        panelPixels(radioAfterPeer, "radio-tft");
+    require(radioPixelsAfter != radioPixelsBefore,
+            "authorized peer RF frame did not reach remote radio firmware");
+
+    (void)call(a, "step", {{"quanta", 64}});
+    const json radioAfterNoEcho =
+        call(a, "workbench.frame", {{"layout_revision", 0}});
+    require(panelPixels(radioAfterNoEcho, "radio-tft") == senderPixels,
+            "received RF frame was echoed back across the peer link");
+
+    stopDaemon(b, daemonB);
+    stopDaemon(a, daemonA);
+    DaemonProcess restarted = startDaemon(daemonPath, workspaceA, socketA);
+    bitling::daemon::Client reloaded(socketA);
+    const json inert = call(reloaded, "host_rf_peer.status");
+    require(!inert.at("active").get<bool>() &&
+                inert.at("bound_port") == 0 &&
+                !inert.at("config").is_null(),
+            "saved RF peer config activated without fresh opt-in");
+    stopDaemon(reloaded, restarted);
+}
+
+void testEntangledPeerWorkspaces(const std::string& daemonPath,
+                                const std::string& ctlPath,
+                                const std::filesystem::path& root) {
+    const auto workspaceA = root / "entangled-peer-source";
+    const auto workspaceB = root / "entangled-peer-sink";
+    const auto socketA = workspaceA / "bitling.sock";
+    const auto socketB = workspaceB / "bitling.sock";
+    const std::string channel = "bridge α kitchen";
+    const auto prepareWorkspace = [&](const std::filesystem::path& workspace,
+                                      const std::filesystem::path& socket,
+                                      std::string_view board,
+                                      std::string_view pin,
+                                      std::string_view pull) {
+        DaemonProcess daemon = startDaemon(daemonPath, workspace, socket);
+        bitling::daemon::Client client(socket);
+        runCtl(ctlPath, socket,
+               {"board", "add", std::string(board), "BL-M0"});
+        runCtl(ctlPath, socket,
+               {"component", "add", std::string(pin), "entangled_pin",
+                channel, "--board", std::string(board)});
+        runCtl(ctlPath, socket,
+               {"pull", std::string(pin), "A", std::string(pull)});
+        if (board == "sourceboard") {
+            runCtl(ctlPath, socket,
+                   {"component", "add", "source-unrelated",
+                    "entangled_pin", "unrelated channel", "--board",
+                    std::string(board)});
+            runCtl(ctlPath, socket,
+                   {"pull", "source-unrelated", "A", "up"});
+        }
+        stopDaemon(client, daemon);
+    };
+    prepareWorkspace(workspaceA, socketA, "sourceboard", "source-pin", "up");
+    prepareWorkspace(workspaceB, socketB, "sinkboard", "sink-pin", "down");
+    {
+        DaemonProcess daemon = startDaemon(daemonPath, workspaceB, socketB);
+        bitling::daemon::Client client(socketB);
+        runCtl(ctlPath, socketB,
+               {"component", "add", "sink-neighbor", "entangled_pin",
+                channel, "--board", "sinkboard"});
+        runCtl(ctlPath, socketB,
+               {"component", "add", "sink-unrelated", "entangled_pin",
+                "unrelated channel", "--board", "sinkboard"});
+        runCtl(ctlPath, socketB,
+               {"pull", "sink-unrelated", "A", "down"});
+        stopDaemon(client, daemon);
+    }
+
+    std::uint16_t sourcePort = freeLoopbackUdpPort();
+    std::uint16_t sinkPort = freeLoopbackUdpPort();
+    while (sourcePort == sinkPort) {
+        sinkPort = freeLoopbackUdpPort();
+    }
+    const std::string sourceEndpoints =
+        "127.0.0.1:" + std::to_string(sourcePort) + "=127.0.0.1:" +
+        std::to_string(sinkPort);
+    const std::string sinkEndpoints =
+        "127.0.0.1:" + std::to_string(sinkPort) + "=127.0.0.1:" +
+        std::to_string(sourcePort);
+    const std::vector<std::string> sourceOptIn{
+        "--host-entangled-peer", "source", channel, sourceEndpoints};
+    const std::vector<std::string> sinkOptIn{
+        "--host-entangled-peer", "sink", channel, sinkEndpoints};
+
+    DaemonProcess sourceDaemon = startDaemon(
+        daemonPath, workspaceA, socketA, sourceOptIn);
+    DaemonProcess sinkDaemon = startDaemon(
+        daemonPath, workspaceB, socketB, sinkOptIn);
+    bitling::daemon::Client source(socketA);
+    bitling::daemon::Client sink(socketB);
+    const json sourceStatus = call(source, "host_entangled_peer.status");
+    const json sinkStatus = call(sink, "host_entangled_peer.status");
+    require(sourceStatus.at("active").get<bool>() &&
+                sinkStatus.at("active").get<bool>() &&
+                sourceStatus.at("config").at("channel_id") == channel &&
+                sinkStatus.at("config").at("channel_id") == channel,
+            "explicit source/sink channel peer opt-in did not activate");
+
+    (void)call(source, "step", {{"quanta", 1}});
+    const float sourceVoltage =
+        call(source, "pin.read", {{"id", "source-pin"}, {"pin", "A"}})
+            .at("voltage")
+            .get<float>();
+    require(sourceVoltage > 3.0F,
+            "source channel did not produce its pull-up waveform");
+    (void)call(sink, "step", {{"quanta", 1}});
+    const float mirrored =
+        call(sink, "pin.read", {{"id", "sink-neighbor"}, {"pin", "A"}})
+            .at("voltage")
+            .get<float>();
+    const float unrelated =
+        call(sink, "pin.read", {{"id", "sink-unrelated"}, {"pin", "A"}})
+            .at("voltage")
+            .get<float>();
+    require(mirrored > 3.0F && unrelated < 0.1F,
+            "channel waveform did not reach only its configured local sink");
+    (void)call(sink, "step", {{"quanta", 1}});
+    const float released =
+        call(sink, "pin.read", {{"id", "sink-neighbor"}, {"pin", "A"}})
+            .at("voltage")
+            .get<float>();
+    require(released < 0.1F,
+            "sink host input remained driven after its 64 samples drained");
+
+    stopDaemon(sink, sinkDaemon);
+    stopDaemon(source, sourceDaemon);
+    DaemonProcess authorizedSource = startDaemon(
+        daemonPath, workspaceA, socketA, sourceOptIn);
+    DaemonProcess untrustedSink = startDaemon(daemonPath, workspaceB, socketB);
+    bitling::daemon::Client sourceAgain(socketA);
+    bitling::daemon::Client sinkAgain(socketB);
+    (void)call(sourceAgain, "step", {{"quanta", 1}});
+    const json inert = call(sinkAgain, "host_entangled_peer.status");
+    require(!inert.at("active").get<bool>() &&
+                inert.at("bound_port") == 0 &&
+                inert.at("config").at("channel_id") == channel,
+            "saved entangled peer config activated without fresh consent");
+    (void)call(sinkAgain, "step", {{"quanta", 1}});
+    const float noStaleDrive =
+        call(sinkAgain, "pin.read",
+             {{"id", "sink-neighbor"}, {"pin", "A"}})
+            .at("voltage")
+            .get<float>();
+    require(noStaleDrive < 0.1F,
+            "inert imported peer configuration still drove the sink");
+    runCtl(ctlPath, socketB, {"entangled-peer"});
+    stopDaemon(sinkAgain, untrustedSink);
+    stopDaemon(sourceAgain, authorizedSource);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 3,
-                "expected bitlingd motherboard.elf pingpong.elf");
+        require(argc == 4,
+                "expected bitlingd bitlingctl motherboard.elf pingpong.elf");
         TempDirectory temporary;
         const std::string daemonPath = argv[1];
+        const std::string ctlPath = argv[2];
         const auto root = temporary.path();
-        testHostSocketWorkspace(daemonPath, root, argv[2]);
+        testStartupFailureRetry(daemonPath, root);
+        testLedFaultPersistence(daemonPath, ctlPath, root);
+        testBoardConfiguration(daemonPath, ctlPath, root);
+        testCatalogAudioAndEntangledChannels(daemonPath, ctlPath, root);
+        testHostRfPeerWorkspaces(daemonPath, root);
+        testEntangledPeerWorkspaces(daemonPath, ctlPath, root);
+        testHostSocketWorkspace(daemonPath, root, argv[3]);
         testLivingDeskPersistenceAndUart1(daemonPath, root);
         testRealtimeLivingDeskKeyboard(daemonPath, root);
         return 0;

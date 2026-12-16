@@ -16,6 +16,8 @@ namespace json_detail {
 [[nodiscard]] PinRef deserializePinRef(const nlohmann::json& value);
 [[nodiscard]] nlohmann::json serializeTransform(const sim::Transform& value);
 [[nodiscard]] sim::Transform deserializeTransform(const nlohmann::json& value);
+[[nodiscard]] nlohmann::json serializeBoard(const sim::Board& value);
+[[nodiscard]] sim::Board deserializeBoard(const nlohmann::json& value);
 } // namespace json_detail
 
 } // namespace bitling::daemon

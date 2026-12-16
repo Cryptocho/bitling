@@ -2,6 +2,7 @@
 
 #include "cpu.hpp"
 #include "ether.hpp"
+#include "parts.hpp"
 
 #include <array>
 #include <cstddef>
@@ -123,6 +124,35 @@ enum class Pin : std::uint8_t {
     I2c0Sda,
     Scl,
     Sda,
+    Spi1Sck,
+    Spi1Mosi,
+    Spi1Cs,
+    D1,
+    D2,
+    D3,
+    Dc,
+    // Device-local indexed contacts. Contact2..5 already predate this block;
+    // do not infer the index from the enum's numeric value.
+    Contact0,
+    Contact1,
+    Contact6,
+    Contact7,
+    Contact8,
+    Contact9,
+    Contact10,
+    Contact11,
+    Contact12,
+    Contact13,
+    Contact14,
+    Contact15,
+    Plus,
+    Minus,
+    K,
+    Common,
+    V5,
+    Y,
+    R,
+    G,
 };
 
 struct PinRef {
@@ -184,6 +214,14 @@ struct LedSnapshot {
     std::optional<ComponentFault> fault;
 };
 
+struct RgbLedSnapshot {
+    std::string id;
+    std::array<float, 3> current_ma{};
+    std::array<float, 3> brightness{};
+    std::array<bool, 3> faulted{};
+    float common_cathode_voltage = 0.0F;
+};
+
 struct OledSnapshot {
     std::string id;
     std::array<std::uint8_t, kOledFramebufferBytes> framebuffer{};
@@ -216,6 +254,14 @@ struct CardSlotSnapshot {
     std::string id;
     bool inserted = true;
     bool available = false;
+};
+
+// These are resolved net samples, so `floating` reports a HiZ output when no
+// external circuit drives the corresponding regulator rail.
+struct RegulatorSnapshot {
+    std::string id;
+    PinSnapshot five_volt;
+    PinSnapshot three_volt3;
 };
 
 struct ButtonSnapshot {
@@ -326,6 +372,22 @@ public:
     std::string addResistor(std::string id, float ohms);
     std::string addLed(std::string id, float forward_voltage = 2.0F,
                        float max_current_ma = 20.0F);
+    std::string addCapacitor(std::string id,
+                             double capacitance_farads = 1.0e-6);
+    std::string addDiode(
+        std::string id,
+        float forward_voltage = sim::parts::kSiliconDiodeForwardVoltage);
+    std::string addRgbLed(std::string id);
+    // Reapply persisted overcurrent latches after recreating a physical part.
+    // These restoration-only operations never clear a fault or replay smoke.
+    void restoreLedFault(std::string_view id);
+    void restoreRgbLedFaults(std::string_view id,
+                             std::array<bool, 3> faulted_channels);
+    std::string addToggle(std::string id);
+    std::string addRegulator(std::string id);
+    std::string addQuadratureEncoder(std::string id);
+    std::string addLogicGate(std::string id, sim::parts::LogicGate gate);
+    std::string addShiftRegister595(std::string id);
     std::string addOled(std::string id);
     std::string addPanel(std::string id, std::uint32_t width,
                          std::uint32_t height);
@@ -339,6 +401,9 @@ public:
     std::string addPotentiometer(std::string id,
                                  float resistance_ohms = 10'000.0F);
     void setPotentiometer(std::string_view id, float position);
+    void setToggle(std::string_view id, bool on);
+    void setRegulatorEnabled(std::string_view id, bool enabled);
+    void rotateEncoder(std::string_view id, int detents);
     std::string addEchoCrystal(std::string id);
     std::string addEntangledPin(std::string id, std::string channel_id);
     void setEntangledChannel(std::string_view id, std::string channel_id);
@@ -364,6 +429,8 @@ public:
 
     BoardSnapshot board(std::string_view id) const;
     LedSnapshot led(std::string_view id) const;
+    RgbLedSnapshot rgbLed(std::string_view id) const;
+    RegulatorSnapshot regulator(std::string_view id) const;
     OledSnapshot oled(std::string_view id) const;
     PanelSnapshot panel(std::string_view id) const;
     KeyboardMatrixSnapshot keyboardMatrix(std::string_view id) const;

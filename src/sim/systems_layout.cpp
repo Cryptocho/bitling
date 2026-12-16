@@ -6,52 +6,9 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace bitling::sim {
 namespace {
-
-std::vector<Pad> soc1Positions(std::string_view boardId) {
-    std::vector<Pad> positions;
-    positions.reserve(52);
-    for (int x = 0; x < 13; ++x) {
-        positions.push_back({std::string(boardId), x, 13});
-    }
-    for (int z = 13; z >= 1; --z) {
-        positions.push_back({std::string(boardId), 13, z});
-    }
-    for (int x = 13; x >= 1; --x) {
-        positions.push_back({std::string(boardId), x, 0});
-    }
-    for (int z = 0; z <= 12; ++z) {
-        positions.push_back({std::string(boardId), 0, z});
-    }
-    return positions;
-}
-
-Pin soc1Pin(std::size_t index) {
-    if (index < 48) {
-        const unsigned value = static_cast<unsigned>(index);
-        return value < 32
-                   ? static_cast<Pin>(static_cast<unsigned>(Pin::Gpio0) + value)
-                   : static_cast<Pin>(static_cast<unsigned>(Pin::Gpio32) + value - 32);
-    }
-    constexpr std::array<Pin, 4> serial = {
-        Pin::Uart0Tx, Pin::Uart0Rx, Pin::Uart1Tx, Pin::Uart1Rx,
-    };
-    return serial[index - 48];
-}
-
-void bindSoc1Pins(Circuit& circuit, std::string_view boardId) {
-    const auto positions = soc1Positions(boardId);
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-        if (!circuit.bindPad(positions[i],
-                             {std::string(boardId), soc1Pin(i)},
-                             std::string(boardId))) {
-            throw std::logic_error("failed to bind SOC1 physical pins");
-        }
-    }
-}
 
 Pad dsp1Pad(Circuit& circuit, std::string_view boardId, Pin signal) {
     for (int z = 0; z < 14; ++z) {
@@ -182,7 +139,7 @@ void installLivingDesk(Circuit& circuit) {
                  makeBoard("radio", Chip::DSP1, "radio_case",
                            {0.076F, 0.0075F, -0.064F}));
 
-    bindSoc1Pins(circuit, "motherboard");
+    circuit.bindSoc1PhysicalPins("motherboard", 6.5F, 6.5F);
     circuit.bindDsp1PhysicalPins("terminal", 7, 1);
     circuit.bindDsp1PhysicalPins("radio", 7, 1);
 

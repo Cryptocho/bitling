@@ -74,6 +74,37 @@ void testSampleIndexedPwm() {
             "M0 unexpectedly exposed DMA registers");
 }
 
+void testSampleTimestampedPwmWrites() {
+    WaveUnits units(Chip::M0);
+    units.beginQuantum(64);
+    write(units, BITLING_PWM_PERIOD(0), 8);
+    write(units, BITLING_PWM_DUTY(0), 3);
+    write(units, BITLING_PWM_CONTROL(0), 0);
+    units.beginQuantum(128);
+    require(units.writeAt(BITLING_PWM_PERIOD(0), 8, 152) &&
+                units.writeAt(BITLING_PWM_DUTY(0), 3, 152) &&
+                units.writeAt(BITLING_PWM_CONTROL(0), BITLING_PWM_ENABLE, 152),
+            "timestamped PWM register write failed");
+    require(!units.pwmOutputEnabled(0, 151) &&
+                !units.pwmOutput(0, 151),
+            "PWM write affected a sample before its MMIO event");
+    require(units.pwmOutputEnabled(0, 152) &&
+                units.pwmOutput(0, 152) &&
+                units.pwmOutput(0, 154) &&
+                !units.pwmOutput(0, 155),
+            "PWM write did not take effect at its exact event sample");
+    require(units.writeAt(BITLING_PWM_CONTROL(0), 0, 156) &&
+                !units.pwmOutputEnabled(0, 156),
+            "PWM disable was not timestamped");
+    require(units.writeAt(BITLING_PWM_CONTROL(0), BITLING_PWM_ENABLE, 160),
+            "PWM re-enable was not timestamped");
+    units.beginQuantum(192);
+    require(units.pwmOutput(0, 192) &&
+                units.pwmOutput(0, 194) &&
+                !units.pwmOutput(0, 195),
+            "PWM state did not carry into the next quantum");
+}
+
 void testDmaGuestMemoryCopyAndErrors() {
     Cpu cpu(Chip::DSP1);
     WaveDmaAccess access{
@@ -213,6 +244,7 @@ void testSoc1ExposesDma() {
 int main() {
     try {
         testSampleIndexedPwm();
+        testSampleTimestampedPwmWrites();
         testDmaGuestMemoryCopyAndErrors();
         testDmaFifoTransfers();
         testSoc1ExposesDma();

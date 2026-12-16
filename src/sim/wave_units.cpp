@@ -38,6 +38,17 @@ void storeLittleEndian(std::uint32_t value,
 WaveUnits::WaveUnits(Chip chip, WaveDmaAccess dmaAccess)
     : chip_(chip), dmaAccess_(std::move(dmaAccess)) {}
 
+void WaveUnits::reset() noexcept {
+    pwmState_.fill({});
+    pwmQuantumStart_.fill({});
+    pwmQuantumFirstSample_ = 0;
+    pwmEvents_.clear();
+    dmaSource_ = 0;
+    dmaDestination_ = 0;
+    dmaLength_ = 0;
+    dmaStatus_ = 0;
+}
+
 bool WaveUnits::read(std::uint32_t addr, std::uint32_t& value) {
     if ((addr & 3u) != 0u) {
         return false;
@@ -55,13 +66,13 @@ bool WaveUnits::read(std::uint32_t addr, std::uint32_t& value) {
             (addr - BITLING_PWM_BASE) % BITLING_PWM_CHANNEL_STRIDE;
         switch (offset) {
         case 0x00:
-            value = pwmPeriod_[channel];
+            value = pwmState_[channel].period;
             return true;
         case 0x04:
-            value = pwmDuty_[channel];
+            value = pwmState_[channel].duty;
             return true;
         case 0x08:
-            value = pwmControl_[channel];
+            value = pwmState_[channel].control;
             return true;
         default:
             return false;
@@ -100,27 +111,14 @@ bool WaveUnits::write(std::uint32_t addr, std::uint32_t value) {
             addr >= BITLING_PWM_BASE + 2 * BITLING_PWM_CHANNEL_STRIDE) {
             return false;
         }
-        const unsigned channel =
-            static_cast<unsigned>((addr - BITLING_PWM_BASE) /
-                                  BITLING_PWM_CHANNEL_STRIDE);
-        const std::uint32_t offset =
-            (addr - BITLING_PWM_BASE) % BITLING_PWM_CHANNEL_STRIDE;
-        switch (offset) {
-        case 0x00:
-            pwmPeriod_[channel] = value;
-            return true;
-        case 0x04:
-            pwmDuty_[channel] = value;
-            return true;
-        case 0x08:
-            if ((value & ~BITLING_PWM_ENABLE) != 0) {
-                return false;
-            }
-            pwmControl_[channel] = value;
-            return true;
-        default:
+        unsigned channel = 0;
+        if (!writePwm(addr, value, channel)) {
             return false;
         }
+        pwmQuantumStart_ = pwmState_;
+        pwmQuantumFirstSample_ = 0;
+        pwmEvents_.clear();
+        return true;
     }
 
     if (chip_ == Chip::M0 || addr < BITLING_DMA_BASE ||
@@ -155,14 +153,95 @@ bool WaveUnits::write(std::uint32_t addr, std::uint32_t value) {
     }
 }
 
-bool WaveUnits::pwmOutput(unsigned channel,
-                          std::uint64_t sampleIndex) const noexcept {
-    if (chip_ != Chip::M0 || channel >= 2 ||
-        (pwmControl_[channel] & BITLING_PWM_ENABLE) == 0 ||
-        pwmPeriod_[channel] == 0 || pwmDuty_[channel] == 0) {
+void WaveUnits::beginQuantum(std::uint64_t firstSample) {
+    pwmQuantumStart_ = pwmState_;
+    pwmQuantumFirstSample_ = firstSample;
+    pwmEvents_.clear();
+}
+
+bool WaveUnits::writeAt(std::uint32_t addr, std::uint32_t value,
+                        std::uint64_t sampleIndex) {
+    if ((addr & 3u) != 0u) {
         return false;
     }
-    return sampleIndex % pwmPeriod_[channel] < pwmDuty_[channel];
+    if (chip_ == Chip::M0 && addr >= BITLING_PWM_BASE &&
+        addr < BITLING_PWM_BASE + 2 * BITLING_PWM_CHANNEL_STRIDE) {
+        unsigned channel = 0;
+        if (!writePwm(addr, value, channel)) {
+            return false;
+        }
+        const PwmState& state = pwmState_[channel];
+        pwmEvents_.push_back(
+            {sampleIndex, channel, state.period, state.duty, state.control});
+        return true;
+    }
+    return write(addr, value);
+}
+
+bool WaveUnits::writePwm(std::uint32_t addr, std::uint32_t value,
+                         unsigned& channel) {
+    if (chip_ != Chip::M0 || addr < BITLING_PWM_BASE ||
+        addr >= BITLING_PWM_BASE + 2 * BITLING_PWM_CHANNEL_STRIDE) {
+        return false;
+    }
+    channel = static_cast<unsigned>((addr - BITLING_PWM_BASE) /
+                                    BITLING_PWM_CHANNEL_STRIDE);
+    const std::uint32_t offset =
+        (addr - BITLING_PWM_BASE) % BITLING_PWM_CHANNEL_STRIDE;
+    switch (offset) {
+    case 0x00:
+        pwmState_[channel].period = value;
+        return true;
+    case 0x04:
+        pwmState_[channel].duty = value;
+        return true;
+    case 0x08:
+        if ((value & ~BITLING_PWM_ENABLE) != 0) {
+            return false;
+        }
+        pwmState_[channel].control = value;
+        return true;
+    default:
+        return false;
+    }
+}
+
+WaveUnits::PwmState WaveUnits::pwmStateAt(
+    unsigned channel, std::uint64_t sampleIndex) const noexcept {
+    if (channel >= pwmState_.size()) {
+        return {};
+    }
+    PwmState state = pwmQuantumStart_[channel];
+    if (sampleIndex < pwmQuantumFirstSample_) {
+        return state;
+    }
+    for (const PwmEvent& event : pwmEvents_) {
+        if (event.sample > sampleIndex) {
+            break;
+        }
+        if (event.channel == channel) {
+            state = {event.period, event.duty, event.control};
+        }
+    }
+    return state;
+}
+
+bool WaveUnits::pwmOutput(unsigned channel,
+                          std::uint64_t sampleIndex) const noexcept {
+    if (!pwmOutputEnabled(channel, sampleIndex)) {
+        return false;
+    }
+    const PwmState state = pwmStateAt(channel, sampleIndex);
+    if (state.period == 0 || state.duty == 0) {
+        return false;
+    }
+    return sampleIndex % state.period < state.duty;
+}
+
+bool WaveUnits::pwmOutputEnabled(
+    unsigned channel, std::uint64_t sampleIndex) const noexcept {
+    return chip_ == Chip::M0 && channel < pwmState_.size() &&
+           (pwmStateAt(channel, sampleIndex).control & BITLING_PWM_ENABLE) != 0;
 }
 
 bool WaveUnits::runDma(std::uint32_t control) {

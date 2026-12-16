@@ -1,0 +1,24 @@
+{
+  "id": "gate_not",
+  "mesh": "gate_not.glb",
+  "pins": [
+    "pin_0",
+    "pin_1"
+  ],
+  "anchors": {
+    "pin_0": [
+      -0.0254,
+      0,
+      0
+    ],
+    "pin_1": [
+      0.0254,
+      0,
+      0
+    ]
+  },
+  "pin_names": {
+    "pin_0": "A",
+    "pin_1": "Y"
+  }
+}

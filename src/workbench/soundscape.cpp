@@ -18,14 +18,14 @@ namespace {
 
 constexpr float kMetersPerWyrmUnit = 0.1f;
 constexpr float kBoardFullScaleVolts = 3.3f;
-constexpr float kSilenceThresholdVolts = 1.0e-5f;
+constexpr float kDcBlockerPole = 0.9986919f; // 20 Hz corner at 96 kHz.
 constexpr std::size_t kSizzleSamples = 2'400; // 25 ms at 96 kHz.
 constexpr std::size_t kSizzleVoices = 4;
 constexpr float kSizzleGain = 0.24f;
 
 [[nodiscard]] std::size_t checkedEmitterCapacity(std::size_t maxSources) {
     if (maxSources == 0 ||
-        maxSources > std::numeric_limits<AudioEmitterId>::max() -
+        maxSources > std::numeric_limits<std::uint32_t>::max() -
                          kSizzleVoices) {
         throw std::invalid_argument("soundscape source capacity is out of range");
     }
@@ -57,37 +57,46 @@ struct Soundscape::Impl final {
         std::uint64_t nextSample = 0;
         bool hasSampleCursor = false;
         bool present = false;
-        bool receivedBlock = false;
         bool muted = false;
         bool directMonitor = false;
+        bool dcInitialized = false;
+        float previousInput = 0.0f;
+        float previousOutput = 0.0f;
     };
 
     explicit Impl(std::size_t maxSources)
         : mixer(checkedEmitterCapacity(maxSources)) {
         for (AudioEmitterId& emitter : sizzleEmitters) {
-            emitter = mixer.createEmitter(
+            const auto created = mixer.createEmitter(
                 {.gain = kSizzleGain,
                  .minDistance = 0.05f,
                  .maxDistance = 1.5f,
                  .rolloff = 1.0f});
+            if (!created) {
+                throw std::logic_error("soundscape sizzle emitter capacity missing");
+            }
+            emitter = *created;
         }
     }
 
     [[nodiscard]] Source& ensureSource(const std::string& id) {
         Source& source = sources[id];
         if (!source.emitter) {
-            source.emitter = mixer.createEmitter(
+            const auto created = mixer.createEmitter(
                 {.minDistance = 0.1f,
                  .maxDistance = 4.0f,
                  .rolloff = 1.0f});
-            mixer.setDirectMonitor(*source.emitter, source.directMonitor);
+            if (created) {
+                source.emitter = *created;
+                mixer.setDirectMonitor(*source.emitter, source.directMonitor);
+            }
         }
         return source;
     }
 
     void pushBlock(Source& source, const daemon::AudioBlock& block,
                    std::array<float, SpatialAudioMixer::ringCapacitySamples>&
-                       converted) {
+                       converted) noexcept {
         if (block.sampleRateHz != SpatialAudioMixer::inputSampleRate) {
             return;
         }
@@ -103,46 +112,75 @@ struct Soundscape::Impl final {
                     source.nextSample - block.firstSample;
                 firstNewSample = static_cast<std::size_t>(
                     std::min<std::uint64_t>(overlap, block.voltages.size()));
+            } else if (block.firstSample > source.nextSample) {
+                advanceDcSilence(source,
+                                 block.firstSample - source.nextSample);
             }
         }
 
-        std::size_t sampleCount = block.voltages.size() - firstNewSample;
+        const std::size_t sampleCount =
+            block.voltages.size() - firstNewSample;
         // A stale first capture can contain the entire retained history. Keep
         // only its newest ring-sized tail rather than introducing long latency.
-        if (sampleCount > converted.size()) {
-            firstNewSample += sampleCount - converted.size();
-            sampleCount = converted.size();
-        }
+        const std::size_t tailSkip =
+            sampleCount > converted.size() ? sampleCount - converted.size() : 0;
+        const std::size_t queuedSamples = sampleCount - tailSkip;
 
         if (sampleCount != 0) {
-            double mean = 0.0;
             for (std::size_t i = 0; i < sampleCount; ++i) {
-                const float voltage = block.voltages[firstNewSample + i];
-                mean += std::isfinite(voltage) ? voltage : 0.0f;
+                const float voltage =
+                    block.voltages[firstNewSample + i];
+                const float input =
+                    std::isfinite(voltage)
+                        ? std::clamp(voltage, 0.0f, kBoardFullScaleVolts) *
+                                  (2.0f / kBoardFullScaleVolts) -
+                              1.0f
+                        : 0.0f;
+                const float output = filterSample(source, input);
+                if (i >= tailSkip) {
+                    converted[i - tailSkip] = output;
+                }
             }
-            mean /= static_cast<double>(sampleCount);
-
-            float peakDeviation = 0.0f;
-            for (std::size_t i = 0; i < sampleCount; ++i) {
-                const float voltage = block.voltages[firstNewSample + i];
-                const float centered =
-                    (std::isfinite(voltage) ? voltage : 0.0f) -
-                    static_cast<float>(mean);
-                peakDeviation = std::max(peakDeviation, std::abs(centered));
-                converted[i] = centered * (2.0f / kBoardFullScaleVolts);
+            if (source.emitter && !source.muted && queuedSamples != 0) {
+                (void)mixer.pushPcm96k(
+                    *source.emitter,
+                    std::span<const float>(converted.data(), queuedSamples));
             }
-            if (peakDeviation <= kSilenceThresholdVolts) {
-                std::fill_n(converted.begin(), sampleCount, 0.0f);
-            }
-            (void)mixer.pushPcm96k(
-                *source.emitter,
-                std::span<const float>(converted.data(), sampleCount));
         }
 
-        // `firstSample` is authoritative even when capture reports a gap in
-        // `droppedSamples`; do not synthesize a delayed silence backlog.
+        // Gaps are already rendered as underrun silence in real time. Advance
+        // the filter state, but do not enqueue old silence that delays new audio.
         source.nextSample = std::max(source.nextSample, endSample);
         source.hasSampleCursor = true;
+    }
+
+    static float filterSample(Source& source, float input) noexcept {
+        if (!source.dcInitialized) {
+            source.previousInput = input;
+            source.previousOutput = 0.0f;
+            source.dcInitialized = true;
+            return 0.0f;
+        }
+        const float output =
+            input - source.previousInput + kDcBlockerPole * source.previousOutput;
+        source.previousInput = input;
+        source.previousOutput = output;
+        return output;
+    }
+
+    static void advanceDcSilence(Source& source,
+                                 std::uint64_t samples) noexcept {
+        if (!source.dcInitialized || samples == 0) {
+            return;
+        }
+        float output =
+            -source.previousInput + kDcBlockerPole * source.previousOutput;
+        if (samples > 1) {
+            output *= static_cast<float>(
+                std::pow(kDcBlockerPole, static_cast<double>(samples - 1)));
+        }
+        source.previousInput = 0.0f;
+        source.previousOutput = output;
     }
 
     SpatialAudioMixer mixer;
@@ -166,24 +204,43 @@ void Soundscape::update(const daemon::Frame& frame,
     for (auto& [id, source] : impl_->sources) {
         (void)id;
         source.present = false;
-        source.receivedBlock = false;
+    }
+
+    for (const daemon::AudioSourceFrame& audioSource : frame.audioSources) {
+        const auto found = impl_->sources.find(audioSource.id);
+        if (found != impl_->sources.end()) {
+            found->second.present = true;
+        }
+    }
+
+    // Retire removed parts before allocating new ones so the bounded pool can
+    // be reused immediately, even if one source is replaced by another frame.
+    for (auto it = impl_->sources.begin(); it != impl_->sources.end();) {
+        if (!it->second.present) {
+            if (it->second.emitter) {
+                impl_->mixer.removeEmitter(*it->second.emitter);
+            }
+            it = impl_->sources.erase(it);
+        } else {
+            ++it;
+        }
     }
 
     for (const daemon::AudioSourceFrame& audioSource : frame.audioSources) {
         Impl::Source& source = impl_->ensureSource(audioSource.id);
         source.present = true;
-        impl_->mixer.setEmitterPosition(*source.emitter,
-                                        inMeters(audioSource.positionMeters));
+        if (source.emitter) {
+            impl_->mixer.setEmitterPosition(
+                *source.emitter, inMeters(audioSource.positionMeters));
+        }
     }
 
     std::array<float, SpatialAudioMixer::ringCapacitySamples> converted{};
     for (const daemon::AudioBlock& block : frame.audio) {
         const auto found = impl_->sources.find(block.source);
-        if (found == impl_->sources.end() || !found->second.present ||
-            block.sampleRateHz != SpatialAudioMixer::inputSampleRate) {
+        if (found == impl_->sources.end() || !found->second.present) {
             continue;
         }
-        found->second.receivedBlock = true;
         impl_->pushBlock(found->second, block, converted);
     }
 
@@ -193,9 +250,7 @@ void Soundscape::update(const daemon::Frame& frame,
             continue;
         }
         impl_->mixer.setEmitterGain(
-            *source.emitter,
-            source.present && source.receivedBlock && !source.muted ? 1.0f
-                                                                    : 0.0f);
+            *source.emitter, source.muted ? 0.0f : 1.0f);
         impl_->mixer.setDirectMonitor(*source.emitter, source.directMonitor);
     }
 }
@@ -212,9 +267,13 @@ void Soundscape::setMuted(std::string_view sourceId, bool muted) {
     Impl::Source& source = impl_->sources[std::string(sourceId)];
     source.muted = muted;
     if (source.emitter) {
-        const bool audible =
-            source.present && source.receivedBlock && !source.muted;
-        impl_->mixer.setEmitterGain(*source.emitter, audible ? 1.0f : 0.0f);
+        if (muted) {
+            impl_->mixer.setEmitterGain(*source.emitter, 0.0f);
+            impl_->mixer.removeEmitter(*source.emitter);
+            source.emitter.reset();
+        } else {
+            impl_->mixer.setEmitterGain(*source.emitter, 1.0f);
+        }
     }
 }
 

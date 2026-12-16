@@ -1,0 +1,22 @@
+{
+  "id": "host_audio_out",
+  "mesh": "host_audio_out.glb",
+  "pins": [
+    "pin_0"
+  ],
+  "anchors": {
+    "pin_0": [
+      0,
+      0,
+      0
+    ],
+    "sound_0": [
+      0,
+      0.146,
+      0
+    ]
+  },
+  "pin_names": {
+    "pin_0": "IN"
+  }
+}

@@ -57,6 +57,23 @@ std::uint32_t encodeB(int immediate, unsigned rs1, unsigned rs2,
            (((value >> 11) & 1U) << 7) | 0x63U;
 }
 
+std::vector<std::uint8_t> dacFirmware(std::uint32_t value) {
+    const std::uint32_t loadValue =
+        value < 2048 ? encodeI(static_cast<int>(value), 0, 0, 2, 0x13)
+                     : 0x00001137U; // lui x2,1
+    const std::uint32_t adjust =
+        value < 2048 ? 0x00000013U
+                     : encodeI(static_cast<int>(value) - 4096, 2, 0, 2,
+                               0x13);
+    return image(std::array<std::uint32_t, 5>{
+        0x400080b7U, // lui x1,0x40008: ADC/DAC base
+        loadValue,
+        adjust,
+        encodeS(8, 1, 2, 2), // sw x2,DAC0(x1)
+        0x0000006fU,         // jal x0,0
+    });
+}
+
 void testLedCurrentAndOvercurrent() {
     const auto firmware = image(kDriveGpio0High);
     Desk safe;
@@ -200,6 +217,95 @@ void testResistiveCableDriveAndShortProtection() {
     assert(cableShort.inspect({left, Pin::Vcc}).fault ==
            NetFault::ShortCircuit);
     assert(cableShort.diagnostics().size() == 2);
+}
+
+void testAnalogSourcesHaveFiniteImpedance() {
+    constexpr std::uint32_t value = 2048;
+    const float unloadedVoltage =
+        static_cast<float>(value) * (3.3F / 4095.0F);
+    const auto firmware = dacFirmware(value);
+
+    Desk unloaded;
+    const std::string unloadedBoard =
+        unloaded.addBoard("unloaded-dac", Chip::DSP1);
+    unloaded.flash(unloadedBoard, firmware);
+    unloaded.step();
+    assert(unloaded.inspect({unloadedBoard, Pin::Dac0}).voltage ==
+           unloadedVoltage);
+
+    Desk loaded;
+    const std::string loadedBoard = loaded.addBoard("loaded-dac", Chip::DSP1);
+    loaded.flash(loadedBoard, firmware);
+    const std::string resistor = loaded.addResistor("dac-load", 1'000.0F);
+    loaded.connect({loadedBoard, Pin::Dac0}, {resistor, Pin::A});
+    loaded.connect({resistor, Pin::B}, {loadedBoard, Pin::Gnd});
+    loaded.step();
+    const float loadedVoltage =
+        loaded.inspect({loadedBoard, Pin::Dac0}).voltage;
+    assert(std::abs(loadedVoltage - unloadedVoltage / 2.0F) < 0.001F);
+    assert(!loaded.board(loadedBoard).electrical_fault);
+
+    Desk pulled;
+    const std::string pulledBoard = pulled.addBoard("pulled-dac", Chip::DSP1);
+    pulled.flash(pulledBoard, firmware);
+    pulled.setPull({pulledBoard, Pin::Dac0}, Pull::Down);
+    pulled.step();
+    const float pulledVoltage = pulled.inspect({pulledBoard, Pin::Dac0}).voltage;
+    assert(std::abs(pulledVoltage -
+                    unloadedVoltage * (100'000.0F / 101'000.0F)) < 0.001F);
+
+    Desk echo;
+    const std::string echoBoard = echo.addBoard("echo-load-board", Chip::M0);
+    echo.flash(echoBoard, image(kLoop));
+    const std::string crystal = echo.addEchoCrystal("loaded-echo");
+    const std::string echoLoad = echo.addResistor("echo-load", 1'000.0F);
+    echo.connect({crystal, Pin::Out}, {echoLoad, Pin::A});
+    echo.connect({echoLoad, Pin::B}, {echoBoard, Pin::Gnd});
+    std::array<float, kSamplesPerQuantum> echoInput;
+    echoInput.fill(3.3F);
+    std::array<float, kSamplesPerQuantum> zeroCv{};
+    echo.queueAnalogSamples({crystal, Pin::In}, echoInput);
+    echo.queueAnalogSamples({crystal, Pin::DelayCv}, zeroCv);
+    echo.queueAnalogSamples({crystal, Pin::FeedbackCv}, zeroCv);
+    echo.step();
+    assert(std::abs(echo.inspect({crystal, Pin::Out}).voltage - 1.65F) <
+           0.01F);
+    assert(!echo.board(echoBoard).electrical_fault);
+
+    Desk paired;
+    const std::string left = paired.addBoard("dac-left", Chip::DSP1);
+    const std::string right = paired.addBoard("dac-right", Chip::DSP1);
+    paired.flash(left, dacFirmware(2048));
+    paired.flash(right, dacFirmware(1024));
+    paired.connect({left, Pin::Dac0}, {right, Pin::Dac0});
+    paired.step(2);
+    const auto leftSamples = paired.pinSamples({left, Pin::Dac0});
+    const auto rightSamples = paired.pinSamples({right, Pin::Dac0});
+    assert(leftSamples.size() == 2 * kSamplesPerQuantum);
+    assert(rightSamples.size() == 2 * kSamplesPerQuantum);
+    const float firstVoltage = 2048.0F * (3.3F / 4095.0F);
+    const float secondVoltage = 1024.0F * (3.3F / 4095.0F);
+    const float sharedVoltage = (firstVoltage + secondVoltage) / 2.0F;
+    assert(std::abs(leftSamples[kSamplesPerQuantum - 1] - firstVoltage) <
+           0.001F);
+    assert(std::abs(rightSamples[kSamplesPerQuantum - 1] - secondVoltage) <
+           0.001F);
+    assert(std::abs(leftSamples[kSamplesPerQuantum] - sharedVoltage) <
+           0.001F);
+    assert(std::abs(rightSamples[kSamplesPerQuantum] - sharedVoltage) <
+           0.001F);
+    assert(!paired.board(left).electrical_fault);
+    assert(!paired.board(right).electrical_fault);
+
+    Desk strongInput;
+    const std::string strongBoard =
+        strongInput.addBoard("strong-input", Chip::M0);
+    strongInput.flash(strongBoard, image(kDriveGpio0High));
+    const std::array<float, kSamplesPerQuantum> lowSamples{};
+    strongInput.queueAnalogSamples({strongBoard, Pin::Gpio0}, lowSamples);
+    strongInput.step();
+    assert(strongInput.board(strongBoard).electrical_fault ==
+           NetFault::ShortCircuit);
 }
 
 void testDsp1ExtendedGpioAndAdc1() {
@@ -380,6 +486,7 @@ int main() {
     testButtonPullUpAndEditableNets();
     testInterboardSampleDelay();
     testResistiveCableDriveAndShortProtection();
+    testAnalogSourcesHaveFiniteImpedance();
     testDsp1ExtendedGpioAndAdc1();
     testSpiFrameRequiresGoodWiringAndNoFault();
     testUartRxBitPhaseAcrossQuanta();

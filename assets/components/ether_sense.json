@@ -1,0 +1,22 @@
+{
+  "id": "ether_sense",
+  "mesh": "ether_sense.glb",
+  "pins": [
+    "pin_0"
+  ],
+  "anchors": {
+    "pin_0": [
+      0,
+      0,
+      0
+    ],
+    "led_0": [
+      0,
+      0.0991,
+      0
+    ]
+  },
+  "pin_names": {
+    "pin_0": "A"
+  }
+}

@@ -128,25 +128,31 @@ void testQuadratureEncoderBothDirections() {
 }
 
 void testToggleAndRegulator() {
+    require(!controlOn(0.49F) && controlOn(0.5F) && controlOn(1.0F),
+            "normalized switch threshold is wrong");
+    require(!controlOn(std::numeric_limits<float>::quiet_NaN()),
+            "non-finite normalized switch value should be off");
+
     ToggleSwitch toggle;
     require(!toggle.on() && !toggle.contactsClosed(),
             "toggle should start open");
-    toggle.setOn(true);
+    toggle.setPosition(0.5F);
     require(toggle.on() && toggle.contactsClosed(),
             "toggle on-state did not close its contacts");
-    toggle.setOn(false);
+    toggle.setPosition(0.49F);
     require(!toggle.contactsClosed(),
             "toggle off-state did not open its contacts");
+    toggle.setOn(true);
+    require(toggle.contactsClosed(),
+            "direct toggle state update did not close its contacts");
 
-    require(regulatorOutputVoltage(5.0F, true) == kLogicHighVoltage,
-            "enabled regulator did not produce 3.3V from its 5V input");
-    require(regulatorOutputVoltage(5.0F, false) == 0.0F,
-            "disabled regulator produced an output");
-    require(regulatorOutputVoltage(3.2F, true) == 0.0F,
-            "regulator claimed regulation with an undervoltage input");
-    require(regulatorOutputVoltage(
-                std::numeric_limits<float>::quiet_NaN(), true) == 0.0F,
-            "regulator should reject a non-finite input");
+    const RegulatorRails off = regulatorRails(false);
+    require(off.groundVoltage == 0.0F && !off.fiveVolt && !off.threeVolt3,
+            "disabled regulator should keep ground common and release both rails");
+    const RegulatorRails on = regulatorRails(true);
+    require(on.groundVoltage == 0.0F && on.fiveVolt == 5.0F &&
+                on.threeVolt3 == kLogicHighVoltage,
+            "enabled regulator did not drive its 5V and 3.3V rails");
 }
 
 void testDiodePolarityAndThreshold() {

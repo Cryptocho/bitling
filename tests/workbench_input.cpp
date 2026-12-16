@@ -1,16 +1,20 @@
 #include "workbench/interaction.hpp"
 #include "workbench/session.hpp"
 #include "workbench/workbench.hpp"
+#include "daemon/workspace.hpp"
 
 #include <wyrm/core/input.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -120,6 +124,30 @@ const daemon::PartFrame* findPart(const daemon::Frame& frame, std::string_view i
     return found == frame.parts.end() ? nullptr : &*found;
 }
 
+class TemporaryDirectory final {
+public:
+    TemporaryDirectory() {
+        const std::string pattern =
+            (std::filesystem::temp_directory_path() / "bitling-workbench-input-XXXXXX")
+                .string();
+        std::vector<char> name(pattern.begin(), pattern.end());
+        name.push_back('\0');
+        char* created = ::mkdtemp(name.data());
+        require(created != nullptr, "could not create temporary workspace directory");
+        path_ = created;
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
 std::optional<sim::Pad> padForPin(const sim::Layout& layout, std::string_view board,
                                   Pin pin) {
     const auto found = std::ranges::find_if(layout.padBindings, [board, pin](const auto& binding) {
@@ -132,6 +160,12 @@ std::optional<sim::Pad> padForPin(const sim::Layout& layout, std::string_view bo
 glm::vec3 controlWorld(const ViewState& state, const sim::Part& part, float localY) {
     return glm::vec3(state.boards.at(part.board).pose * worldPose(part.transform) *
                      glm::vec4(0, localY, 0, 1));
+}
+
+glm::vec3 controlWorldAt(const ViewState& state, const sim::Part& part,
+                         float localX, float localY, float localZ) {
+    return glm::vec3(state.boards.at(part.board).pose * worldPose(part.transform) *
+                     glm::vec4(localX, localY, localZ, 1));
 }
 
 void testPickingCameraAndBoardControls(char** argv) {
@@ -268,6 +302,8 @@ void testWirePlaceSolderWickAndProbeClip(char** argv) {
     wyrm::core::InputState input;
     ViewState state = makeState(session, 16.0f / 10.0f);
 
+    controls.flipSelectedBoard(true, state);
+    finishTransition(input, controls, extent, session, state);
     controls.selectTool(Tool::Wire, state);
     const sim::Pad wireA{"m0", 0, 0};
     const sim::Pad wireB{"m0", 1, 0};
@@ -282,11 +318,15 @@ void testWirePlaceSolderWickAndProbeClip(char** argv) {
                     (*connection.a.pad == wireB && *connection.b.pad == wireA));
         });
     };
-    require(hasWire(), "Wire drag did not add a real Desk connection");
+    require(hasWire(), "Wire drag did not add a real Desk connection (notice: " +
+                           state.notice + ", assembly: " +
+                           state.boards.at("m0").assembly + ")");
     drag(input, controls, extent, session, state, wireTo, wireFrom);
     frame = refresh(session, state);
     require(!hasWire(), "Wire drag did not remove the selected cable");
 
+    controls.flipSelectedBoard(true, state);
+    finishTransition(input, controls, extent, session, state);
     controls.selectTool(Tool::Place, state);
     state.placeKind = "led";
     const glm::vec2 placePixel = screenPoint(
@@ -343,6 +383,31 @@ void testWirePlaceSolderWickAndProbeClip(char** argv) {
     click(input, controls, extent, session, state, traceFrom);
     (void)refresh(session, state);
     require(!hasTrace(), "Wick click did not remove the selected solder trace");
+
+    controls.setRemoveArmed(true, state);
+    click(input, controls, extent, session, state, solderPixel);
+    frame = refresh(session, state);
+    require(!controls.removeArmed() &&
+                findPart(state.layout, placedId) == nullptr &&
+                std::ranges::none_of(state.layout.padBindings,
+                    [&placedId](const sim::PadBinding& binding) {
+                        return binding.ownerId == placedId;
+                    }),
+            "one-shot Remove did not delete the selected placed component and its leads");
+
+    controls.flipSelectedBoard(true, state);
+    finishTransition(input, controls, extent, session, state);
+    controls.selectTool(Tool::Place, state);
+    state.placeKind = "led";
+    const glm::vec2 replacementPixel = screenPoint(
+        state.camera, WorkbenchInput::padWorld(state, {"m0", 5, 3}), extent);
+    click(input, controls, extent, session, state, replacementPixel);
+    frame = refresh(session, state);
+    require(std::ranges::any_of(state.layout.parts, [&placedId](const sim::Part& part) {
+                return part.id != placedId && part.kind == "led" &&
+                       part.board == "m0" && !part.fixed;
+            }),
+            "replacing a removed component did not create a new simulated part");
 
     const auto adc = WorkbenchInput::scopeAdcPad(state.layout);
     const auto gpio0 = padForPin(state.layout, "m0", Pin::Gpio0);
@@ -539,6 +604,362 @@ void testLivingKeyboardAndRadioPots(char** argv) {
     }
 }
 
+void testCatalogControlsWideBoardAndChannels(char** argv) {
+    constexpr wyrm::core::Extent2D extent{1440, 900};
+    Session session = makeLivingSession(argv);
+    WorkbenchInput controls;
+    wyrm::core::InputState input;
+
+    sim::Board wideBoard;
+    wideBoard.id = "workbench-36x24";
+    wideBoard.chip = Chip::M0;
+    wideBoard.substrateAsset = "perfboard_36x24";
+    wideBoard.gridWidth = 36;
+    wideBoard.gridHeight = 24;
+    wideBoard.transform.positionMeters = {0.82F, 0.0075F, 0.10F};
+    require(session.apply(daemon::AddBoard{wideBoard}).applied,
+            "could not add the supported 36x24 perfboard");
+
+    ViewState state = makeDefaultViewState(16.0f / 10.0f, true);
+    daemon::Frame frame = session.poll();
+    syncViewState(frame, state);
+    state.selectedBoard = wideBoard.id;
+    const sim::Board* board = findBoard(state.layout, wideBoard.id);
+    require(board && board->gridWidth == 36 && board->gridHeight == 24,
+            "36x24 layout dimensions were not retained");
+    const sim::Pad farPad{wideBoard.id, 35, 23};
+    const glm::vec2 farPixel = screenPoint(
+        state.camera, WorkbenchInput::padWorld(state, farPad), extent);
+    const auto farHit = WorkbenchInput::pickBoard(state.camera, state, extent, farPixel);
+    require(farHit && farHit->pad == farPad,
+            "grid ray picking did not reach the far edge of a 36x24 board");
+
+    const auto greenLeads = Session::partLeadOffsets("led_green");
+    require(!greenLeads.empty() &&
+                (std::abs(greenLeads.front().xHoles -
+                          std::round(greenLeads.front().xHoles)) > 1e-3F ||
+                 std::abs(greenLeads.front().zHoles -
+                          std::round(greenLeads.front().zHoles)) > 1e-3F),
+            "catalog LED fixture must include a half-grid physical lead");
+    controls.selectTool(Tool::Place, state);
+    controls.selectPart("led_green", state);
+    const sim::Pad ledPad{wideBoard.id, 8, 20};
+    const glm::vec2 ledPixel = screenPoint(
+        state.camera, WorkbenchInput::padWorld(state, ledPad), extent);
+    step(input, controls, extent, session, state, ledPixel);
+    require(state.previewComponent.has_value(),
+            "selected catalog part did not show a placement preview");
+    const sim::Transform previewTransform = state.previewComponent->transform;
+    click(input, controls, extent, session, state, ledPixel);
+    frame = refresh(session, state);
+    const auto placedLed = std::ranges::find_if(state.layout.parts, [&wideBoard](const sim::Part& part) {
+        return part.kind == "led_green" && part.board == wideBoard.id && !part.fixed;
+    });
+    require(placedLed != state.layout.parts.end(),
+            "catalog selection did not place the green LED on the wide board");
+    require(glm::distance(glm::vec3(placedLed->transform.positionMeters.x,
+                                    placedLed->transform.positionMeters.y,
+                                    placedLed->transform.positionMeters.z),
+                          glm::vec3(previewTransform.positionMeters.x,
+                                    previewTransform.positionMeters.y,
+                                    previewTransform.positionMeters.z)) < 1e-6F &&
+                placedLed->transform.rotationRadians == previewTransform.rotationRadians,
+            "preview and committed placement did not share the same footprint snap");
+    const auto snappedLead = std::ranges::find_if(
+        state.layout.padBindings, [&placedLed](const sim::PadBinding& binding) {
+            return binding.ownerId == placedLed->id &&
+                   binding.pin.pin == Session::partLeadOffsets("led_green").front().pin;
+        });
+    require(snappedLead != state.layout.padBindings.end() &&
+                snappedLead->pad == ledPad,
+            "fractional-footprint first lead did not snap to the clicked grid hole");
+
+    const auto mcuLeads = Session::partLeadOffsets("BL-M0");
+    require(mcuLeads.size() == 20 &&
+                std::ranges::all_of(mcuLeads, [](const sim::PartLeadOffset& lead) {
+                    return lead.boardSignal && lead.deviceSuffix.empty();
+                }),
+            "BL-M0 catalog offsets must map its 20 physical leads to this Board CPU");
+    const sim::Pad mcuPinPad{wideBoard.id, 18, 12};
+    controls.selectPart("BL-M0", state);
+    const glm::vec2 mcuPixel = screenPoint(
+        state.camera, WorkbenchInput::padWorld(state, mcuPinPad), extent);
+    click(input, controls, extent, session, state, mcuPixel);
+    frame = refresh(session, state);
+    const auto placedMcu = std::ranges::find_if(
+        state.layout.parts, [&wideBoard](const sim::Part& part) {
+            return part.kind == "BL-M0" && part.board == wideBoard.id;
+        });
+    require(placedMcu != state.layout.parts.end(),
+            "matching physical M0 package did not install on a blank M0 board");
+    const auto firstMcuLead = std::ranges::find_if(
+        state.layout.padBindings,
+        [&placedMcu, &mcuLeads, &wideBoard](const sim::PadBinding& binding) {
+            return binding.ownerId == placedMcu->id &&
+                   binding.pin.device == wideBoard.id &&
+                   binding.pin.pin == mcuLeads.front().pin;
+        });
+    const auto mcuLeadCount = std::ranges::count_if(
+        state.layout.padBindings, [&placedMcu](const sim::PadBinding& binding) {
+            return binding.ownerId == placedMcu->id;
+        });
+    require(firstMcuLead != state.layout.padBindings.end() &&
+                firstMcuLead->pad == mcuPinPad && mcuLeadCount == 20,
+            "MCU package pins did not bind through the same grid-snapped catalog offsets");
+
+    const auto place = [&](std::string_view kind, sim::Pad pad) {
+        controls.selectPart(kind, state);
+        const glm::vec2 pixel = screenPoint(
+            state.camera, WorkbenchInput::padWorld(state, pad), extent);
+        click(input, controls, extent, session, state, pixel);
+        (void)refresh(session, state);
+        const auto found = std::ranges::find_if(
+            state.layout.parts, [kind, &wideBoard](const sim::Part& part) {
+                return part.kind == kind && part.board == wideBoard.id && !part.fixed;
+            });
+        require(found != state.layout.parts.end(),
+                std::string("catalog placement failed for ") + std::string(kind));
+        return found->id;
+    };
+    const std::string toggleId = place("toggle", {wideBoard.id, 4, 5});
+    const std::string regulatorId = place("regulator", {wideBoard.id, 25, 5});
+    const std::string encoderId = place("encoder", {wideBoard.id, 25, 18});
+    (void)place("pot", {wideBoard.id, 4, 18});
+
+    controls.selectTool(Tool::Hand, state);
+    const sim::Part* toggle = findPart(state.layout, toggleId);
+    require(toggle != nullptr, "placed toggle disappeared from the layout");
+    const bool toggleOn = toggle->normalizedValue >= 0.5F;
+    glm::vec2 switchPixel = screenPoint(
+        state.camera, controlWorldAt(state, *toggle, toggleOn ? 0.019F : -0.019F,
+                                     0.164F, 0.0F), extent);
+    click(input, controls, extent, session, state, switchPixel);
+    frame = refresh(session, state);
+    toggle = findPart(state.layout, toggleId);
+    require(toggle && (toggle->normalizedValue >= 0.5F) != toggleOn,
+            "projected toggle cap did not change the real switch state (notice: " +
+                state.notice + ", value: " +
+                (toggle ? std::to_string(toggle->normalizedValue) : "missing") + ")");
+    switchPixel = screenPoint(
+        state.camera, controlWorldAt(state, *toggle,
+                                     toggleOn ? -0.019F : 0.019F,
+                                     0.164F, 0.0F), extent);
+    click(input, controls, extent, session, state, switchPixel);
+    frame = refresh(session, state);
+    toggle = findPart(state.layout, toggleId);
+    require(toggle && (toggle->normalizedValue >= 0.5F) == toggleOn,
+            "projected toggle cap could not restore its original switch state");
+
+    require(session.apply(daemon::SetSwitch{regulatorId, true}).applied,
+            "could not initialize the physical regulator in its enabled state");
+    session.advance(64, {.elapsedSeconds = 0, .unixEpochSeconds = 1'700'000'000});
+    frame = refresh(session, state);
+    const sim::Part* regulator = findPart(state.layout, regulatorId);
+    const daemon::PartFrame* regulatorFrame = findPart(frame, regulatorId);
+    require(regulator && regulator->normalizedValue >= 0.5F &&
+                regulatorFrame && regulatorFrame->regulator &&
+                !regulatorFrame->regulator->five_volt.floating &&
+                !regulatorFrame->regulator->three_volt3.floating,
+            "enabled regulator did not expose both real output rails");
+    const glm::vec2 regulatorPixel = screenPoint(
+        state.camera, controlWorldAt(state, *regulator,
+                                     0.0122F,
+                                     0.0743F, 0.0298F), extent);
+    click(input, controls, extent, session, state, regulatorPixel);
+    session.advance(64, {.elapsedSeconds = 0, .unixEpochSeconds = 1'700'000'000});
+    frame = refresh(session, state);
+    regulatorFrame = findPart(frame, regulatorId);
+    regulator = findPart(state.layout, regulatorId);
+    require(regulator && regulator->normalizedValue < 0.5F &&
+                regulatorFrame && regulatorFrame->regulator &&
+                regulatorFrame->regulator->five_volt.floating &&
+                regulatorFrame->regulator->three_volt3.floating,
+            "real regulator switch did not disable both outputs to Hi-Z");
+    const glm::vec2 regulatorOffPixel = screenPoint(
+        state.camera, controlWorldAt(state, *regulator, -0.0122F,
+                                     0.0743F, 0.0298F), extent);
+    click(input, controls, extent, session, state, regulatorOffPixel);
+    session.advance(64, {.elapsedSeconds = 0, .unixEpochSeconds = 1'700'000'000});
+    frame = refresh(session, state);
+    regulatorFrame = findPart(frame, regulatorId);
+    regulator = findPart(state.layout, regulatorId);
+    require(regulator && regulator->normalizedValue >= 0.5F &&
+                regulatorFrame && regulatorFrame->regulator &&
+                !regulatorFrame->regulator->five_volt.floating &&
+                !regulatorFrame->regulator->three_volt3.floating &&
+                std::abs(regulatorFrame->regulator->five_volt.voltage - 5.0F) < 0.05F &&
+                std::abs(regulatorFrame->regulator->three_volt3.voltage - 3.3F) < 0.05F,
+            "enabled regulator did not produce real 5 V and 3.3 V snapshots");
+
+    const sim::Part* encoder = findPart(state.layout, encoderId);
+    require(encoder != nullptr, "placed encoder disappeared from the layout");
+    const float encoderStart = encoder->normalizedValue;
+    const glm::vec2 encoderPixel = screenPoint(
+        state.camera, controlWorld(state, *encoder, 0.1565F), extent);
+    drag(input, controls, extent, session, state, encoderPixel,
+         encoderPixel + glm::vec2(24.0F, 0.0F));
+    frame = refresh(session, state);
+    encoder = findPart(state.layout, encoderId);
+    require(encoder && std::abs(encoder->normalizedValue - encoderStart) > 0.01F,
+            "dragging the 3D encoder did not rotate the real device by detents");
+
+    require(Session::validChannelName("测试 Pair A") &&
+                !Session::validChannelName("   "),
+            "channel validator did not accept UTF-8 names and reject whitespace-only names");
+    controls.selectEntangledChannel("测试 Pair A", state);
+    const std::string entangledId = place("entangled_pin", {wideBoard.id, 16, 6});
+    frame = refresh(session, state);
+    const sim::Part* entangled = findPart(state.layout, entangledId);
+    require(entangled && entangled->channelId == "测试 Pair A" &&
+                std::ranges::find(frame.namedChannels, std::string{"测试 Pair A"}) !=
+                    frame.namedChannels.end(),
+            "selected UTF-8 channel was not persisted on the entangled pin");
+    require(controls.entangledChannel() == "测试 Pair A",
+            "channel selection did not remain available for paired placement");
+}
+
+void testFocusResetAndGracefulRelease(char** argv) {
+    constexpr wyrm::core::Extent2D extent{1440, 900};
+    Session session = makeLivingSession(argv);
+    WorkbenchInput controls;
+    wyrm::core::InputState input;
+    ViewState state = makeDefaultViewState(16.0f / 10.0f, true);
+    daemon::Frame frame = session.poll();
+    syncViewState(frame, state);
+    state.selectedBoard = "terminal";
+
+    controls.setKeyboardFocus(true, session, true, state);
+    input.setKey(wyrm::core::Key::H, true);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    frame = refresh(session, state);
+    const daemon::PartFrame* keyboard = findPart(frame, "keyboard-terminal");
+    require(keyboard && keyboard->keyboard && keyboard->keyboard->keys[25],
+            "focused terminal H key was not held before input reset");
+
+    const sim::Part* button = findPart(state.layout, "button-feed");
+    require(button != nullptr, "LivingDesk pet feed button is missing");
+    const glm::vec2 buttonPixel =
+        screenPoint(state.camera, controlWorld(state, *button, 0.142f), extent);
+    input.setMousePosition(buttonPixel);
+    input.setMouseButton(wyrm::core::MouseButton::Left, true);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    frame = refresh(session, state);
+    const daemon::PartFrame* buttonFrame = findPart(frame, "button-feed");
+    require(buttonFrame && buttonFrame->button && buttonFrame->button->pressed,
+            "pet button was not held before input reset");
+
+    // Wyrm's focus-loss path calls InputState::reset() without release edges.
+    input.reset();
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    frame = refresh(session, state);
+    keyboard = findPart(frame, "keyboard-terminal");
+    buttonFrame = findPart(frame, "button-feed");
+    require(keyboard && keyboard->keyboard && !keyboard->keyboard->keys[25] &&
+                buttonFrame && buttonFrame->button && !buttonFrame->button->pressed,
+            "silent Wyrm input reset did not release the real terminal key and button");
+
+    input.setKey(wyrm::core::Key::H, true);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    input.setKey(wyrm::core::Key::H, false);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    frame = refresh(session, state);
+    keyboard = findPart(frame, "keyboard-terminal");
+    require(keyboard && keyboard->keyboard && keyboard->keyboard->keys[25],
+            "a short host tap was not held pending the minimum guest scan interval");
+    input.setMouseButton(wyrm::core::MouseButton::Left, true);
+    input.beginStep();
+    (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+    controls.releaseHeldInputs(session, state);
+    frame = refresh(session, state);
+    keyboard = findPart(frame, "keyboard-terminal");
+    buttonFrame = findPart(frame, "button-feed");
+    require(keyboard && keyboard->keyboard && !keyboard->keyboard->keys[25] &&
+                buttonFrame && buttonFrame->button && !buttonFrame->button->pressed &&
+                !controls.keyboardFocused(),
+            "graceful close release did not clear live terminal key/button state");
+}
+
+void testSocketFocusResetAndGracefulRelease(char** argv) {
+    constexpr wyrm::core::Extent2D extent{1440, 900};
+    TemporaryDirectory temporary;
+    daemon::Workspace workspace(temporary.path() / "workspace");
+    daemon::WorkspaceOptions options;
+    options.living = true;
+    options.firmwareDirectory = std::filesystem::path(argv[1]).parent_path();
+    workspace.load(std::move(options));
+    daemon::IpcServer server(workspace, temporary.path() / "workbench.sock");
+    server.start();
+
+    {
+        Session session = Session::socket(server.socketPath());
+        WorkbenchInput controls;
+        wyrm::core::InputState input;
+        ViewState state = makeDefaultViewState(16.0f / 10.0f, true);
+        daemon::Frame frame = session.poll();
+        syncViewState(frame, state);
+        state.selectedBoard = "terminal";
+
+        controls.setKeyboardFocus(true, session, true, state);
+        input.setKey(wyrm::core::Key::H, true);
+        input.beginStep();
+        (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+        frame = session.poll();
+        const daemon::PartFrame* keyboard = findPart(frame, "keyboard-terminal");
+        require(keyboard && keyboard->keyboard && keyboard->keyboard->keys[25],
+                "socket Session did not relay terminal H key-down");
+
+        const sim::Part* button = findPart(state.layout, "button-feed");
+        require(button != nullptr, "LivingDesk socket workspace lacks the pet button");
+        const glm::vec2 buttonPixel =
+            screenPoint(state.camera, controlWorld(state, *button, 0.142f), extent);
+        input.setMousePosition(buttonPixel);
+        input.setMouseButton(wyrm::core::MouseButton::Left, true);
+        input.beginStep();
+        (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+        frame = session.poll();
+        const daemon::PartFrame* buttonFrame = findPart(frame, "button-feed");
+        require(buttonFrame && buttonFrame->button && buttonFrame->button->pressed,
+                "socket Session did not relay the pet button-down");
+
+        input.reset();
+        input.beginStep();
+        (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+        frame = session.poll();
+        keyboard = findPart(frame, "keyboard-terminal");
+        buttonFrame = findPart(frame, "button-feed");
+        require(keyboard && keyboard->keyboard && !keyboard->keyboard->keys[25] &&
+                    buttonFrame && buttonFrame->button && !buttonFrame->button->pressed,
+                "focus-reset key/button release did not cross the socket connection");
+
+        input.setKey(wyrm::core::Key::H, true);
+        input.beginStep();
+        (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+        input.setKey(wyrm::core::Key::H, false);
+        input.beginStep();
+        (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+        frame = session.poll();
+        keyboard = findPart(frame, "keyboard-terminal");
+        require(keyboard && keyboard->keyboard && keyboard->keyboard->keys[25],
+                "socket tap was not held pending the minimum guest scan interval");
+        input.setMouseButton(wyrm::core::MouseButton::Left, true);
+        input.beginStep();
+        (void)controls.update(input, extent, 1.0f / 60.0f, session, true, state);
+        controls.releaseHeldInputs(session, state);
+        frame = session.poll();
+        keyboard = findPart(frame, "keyboard-terminal");
+        buttonFrame = findPart(frame, "button-feed");
+        require(keyboard && keyboard->keyboard && !keyboard->keyboard->keys[25] &&
+                    buttonFrame && buttonFrame->button && !buttonFrame->button->pressed,
+                "graceful socket-client shutdown did not release live key/button inputs");
+    }
+    server.stop();
+}
+
 void testLivingHostKeyboardHelpSequence(char** argv) {
     constexpr wyrm::core::Extent2D extent{1440, 900};
     constexpr TimeInput time{
@@ -607,8 +1028,11 @@ int main(int argc, char** argv) try {
     testWirePlaceSolderWickAndProbeClip(argv);
     testRaisedPetButtonAndAnalogPot(argv);
     testLivingKeyboardAndRadioPots(argv);
+    testCatalogControlsWideBoardAndChannels(argv);
+    testFocusResetAndGracefulRelease(argv);
+    testSocketFocusResetAndGracefulRelease(argv);
     testLivingHostKeyboardHelpSequence(argv);
-    std::cout << "workbench M2 input/session interactions passed\n";
+    std::cout << "workbench M3 input/session interactions passed\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "workbench input test: " << error.what() << '\n';

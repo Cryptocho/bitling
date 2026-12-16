@@ -5,6 +5,9 @@
 #include "toolbar.hpp"
 #include "workbench.hpp"
 
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
 #include <wyrm/imgui.hpp>
 #include <wyrm/platform/desktop.hpp>
 #include <wyrm/render2d.hpp>
@@ -16,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -148,6 +152,46 @@ const sim::Board* findBoard(const sim::Layout& layout, std::string_view id) {
     return found == layout.boards.end() ? nullptr : &*found;
 }
 
+sim::Board makeExpansionBoard(const sim::Layout& layout) {
+    sim::Board board;
+    board.id = "perfboard36x24";
+    for (unsigned suffix = 2; findBoard(layout, board.id) != nullptr; ++suffix) {
+        board.id = "perfboard36x24-" + std::to_string(suffix);
+    }
+    board.chip = bitling::Chip::M0;
+    board.substrateAsset = "perfboard_36x24";
+    board.gridWidth = 36;
+    board.gridHeight = 24;
+
+    constexpr float gapMeters = 0.02F;
+    const float halfWidth = board.gridWidth * board.pitchMeters * 0.5F;
+    float rightEdge = -halfWidth;
+    float height = 0.0075F;
+    float averageZ = 0.0F;
+    if (!layout.boards.empty()) {
+        height = 0.0F;
+        averageZ = 0.0F;
+        for (const sim::Board& existing : layout.boards) {
+            const float halfExistingWidth =
+                existing.gridWidth * existing.pitchMeters * 0.5F;
+            const float halfExistingDepth =
+                existing.gridHeight * existing.pitchMeters * 0.5F;
+            const float yaw = existing.transform.rotationRadians.y;
+            const float extentX = std::abs(std::cos(yaw)) * halfExistingWidth +
+                                  std::abs(std::sin(yaw)) * halfExistingDepth;
+            rightEdge = std::max(rightEdge,
+                                 existing.transform.positionMeters.x + extentX);
+            height += existing.transform.positionMeters.y;
+            averageZ += existing.transform.positionMeters.z;
+        }
+        height /= static_cast<float>(layout.boards.size());
+        averageZ /= static_cast<float>(layout.boards.size());
+    }
+    board.transform.positionMeters = {
+        rightEdge + halfWidth + gapMeters, height, averageZ};
+    return board;
+}
+
 const sim::Part* findPart(const sim::Layout& layout, std::string_view id) {
     const auto found = std::ranges::find(layout.parts, id, &sim::Part::id);
     return found == layout.parts.end() ? nullptr : &*found;
@@ -155,6 +199,11 @@ const sim::Part* findPart(const sim::Layout& layout, std::string_view id) {
 
 std::string boardDisplayName(const sim::Layout& layout, std::string_view id) {
     if (const sim::Board* board = findBoard(layout, id)) {
+        if (board->substrateAsset == "perfboard_36x24") {
+            const char* chip = board->chip == bitling::Chip::M0 ? "M0"
+                               : board->chip == bitling::Chip::DSP1 ? "DSP1" : "SOC1";
+            return std::string("36×24 洞洞板 · ") + chip;
+        }
         if (board->id == "m0") return "M0";
         if (board->id == "dsp1") return "Portable scope";
         if (board->id == "synth") return "Synth";
@@ -170,12 +219,11 @@ std::string boardDisplayName(const sim::Layout& layout, std::string_view id) {
 std::string audioDisplayName(const sim::Layout& layout, std::string_view sourceId) {
     const sim::Part* part = findPart(layout, sourceId);
     if (!part) return {};
-    // Audio IDs remain private to routing; the toolbar shows the owning instrument.
-    const std::string board = boardDisplayName(layout, part->board);
-    if (!board.empty()) return board;
+    if (part->kind == "host_audio_out") return "Audio tap";
     if (part->kind == "speaker") return "Speaker";
     if (part->kind == "piezo") return "Piezo";
-    return "Audio";
+    // Audio IDs remain private to routing; the toolbar shows the owning instrument.
+    return boardDisplayName(layout, part->board);
 }
 
 std::string boardSummary(const daemon::Frame& frame, const sim::Layout& layout,
@@ -192,22 +240,22 @@ std::string boardSummary(const daemon::Frame& frame, const sim::Layout& layout,
 }
 
 std::string probeSummary(const daemon::Frame& frame, const ViewState& state) {
-    if (!state.probe) return "Probe: click a pad with tool 6; drag from scope ADC0 to clip a lead.";
+    if (!state.probe) return "探针：选择探针工具点击焊盘测量；从示波器 ADC0 拖到焊盘可连接探头。";
     if (!frame.probe || frame.probe->pad != *state.probe) {
-        return "Probe: " + state.probe->board + " (" + std::to_string(state.probe->x) + "," +
-               std::to_string(state.probe->z) + ") — waiting for frame";
+        return "探针 " + state.probe->board + " (" + std::to_string(state.probe->x) + "," +
+               std::to_string(state.probe->z) + ") — 等待采样";
     }
     std::ostringstream text;
-    text << "Probe " << frame.probe->pad.board << " (" << frame.probe->pad.x << ','
+    text << "探针 " << frame.probe->pad.board << " (" << frame.probe->pad.x << ','
          << frame.probe->pad.z << ')';
     if (frame.probe->pin) {
         text << "  " << frame.probe->pin->voltage << " V";
-        if (frame.probe->pin->floating) text << "  floating";
-        if (frame.probe->pin->fault) text << "  short";
+        if (frame.probe->pin->floating) text << "  高阻";
+        if (frame.probe->pin->fault) text << "  短路";
     } else {
-        text << "  no pin binding";
+        text << "  无器件引脚";
     }
-    if (frame.probe->net) text << "  net " << frame.probe->net->pins.size() << " pins";
+    if (frame.probe->net) text << "  网络 " << frame.probe->net->pins.size() << " 引脚";
     return text.str();
 }
 
@@ -216,9 +264,9 @@ void drawInspector(wyrm::imgui::Overlay& inspector, const daemon::Frame& frame,
                    bool connected, bool audioEnabled) {
     inspector.beginFrame(extent, std::max(dt, 1.0f / 60.0f));
     if (state.inspectorOpen) {
-        (void)inspector.beginWindow("INSPECTOR  [I to hide]");
-        inspector.text(connected ? "Session: connected" : "SESSION DISCONNECTED — showing last frame only");
-        inspector.text(std::string("Tool ") + toolName(state.tool) + " | Board " +
+        (void)inspector.beginWindow("检查器  [I 隐藏]");
+        inspector.text(connected ? "仿真已连接" : "仿真断开 — 显示上一帧");
+        inspector.text(std::string("工具 ") + toolName(state.tool) + " | 板 " +
                        boardDisplayName(state.layout, state.selectedBoard));
         for (const auto& board : frame.boards) {
             inspector.text(boardSummary(frame, state.layout, board.id));
@@ -243,13 +291,58 @@ void drawInspector(wyrm::imgui::Overlay& inspector, const daemon::Frame& frame,
                 inspector.text(part.id + " knob " + std::to_string(part.knob->position) +
                                "  " + std::to_string(part.knob->voltage) + " V");
             }
+            if (part.normalizedValue &&
+                (part.kind == "toggle" || part.kind == "regulator" ||
+                 part.kind == "encoder")) {
+                std::ostringstream row;
+                row << part.id << " 位置 " << std::fixed << std::setprecision(2)
+                    << *part.normalizedValue;
+                inspector.text(row.str());
+            }
+            if (part.regulator) {
+                const auto pin = [](std::string_view name,
+                                    const bitling::PinSnapshot& value) {
+                    std::ostringstream row;
+                    row << name << ' ';
+                    if (value.floating) row << "Hi-Z";
+                    else row << std::fixed << std::setprecision(2) << value.voltage << " V";
+                    if (value.fault) row << " 故障";
+                    return row.str();
+                };
+                inspector.text(part.id + " 稳压器  " +
+                               pin("5V", part.regulator->five_volt) + " | " +
+                               pin("3V3", part.regulator->three_volt3));
+            }
+            if (part.rgbLed) {
+                std::ostringstream row;
+                row << part.id << " RGB 电流 ";
+                for (std::size_t channel = 0; channel < part.rgbLed->current_ma.size(); ++channel) {
+                    if (channel != 0) row << " / ";
+                    row << std::fixed << std::setprecision(2)
+                        << part.rgbLed->current_ma[channel] << " mA";
+                    if (part.rgbLed->faulted[channel]) row << " 故障";
+                }
+                inspector.text(row.str());
+            }
+            if (part.etherSense) {
+                std::ostringstream row;
+                row << part.id << " 射频 " << std::fixed << std::setprecision(1)
+                    << part.etherSense->rssi_dbm << " dBm  "
+                    << part.etherSense->power_mw << " mW  "
+                    << part.etherSense->voltage << " V";
+                inspector.text(row.str());
+            }
+            if (const sim::Part* layoutPart = findPart(state.layout, part.id);
+                layoutPart && !layoutPart->channelId.empty()) {
+                inspector.text(part.id + " 频道 " + layoutPart->channelId);
+            }
             if (part.button) {
                 inspector.text(part.id + (part.button->pressed ? " held" : " released"));
             }
         }
-        inspector.text("Layout revision " + std::to_string(frame.layoutRevision) +
-                       " | connections " + std::to_string(state.layout.connections.size()));
-        inspector.text(audioEnabled ? "Audio output enabled" : "Audio output disabled");
+        inspector.text("布局版本 " + std::to_string(frame.layoutRevision) +
+                       " | 连接 " + std::to_string(state.layout.connections.size()));
+        inspector.text(audioEnabled ? "音频输出已启用" : "音频输出已关闭");
         if (!state.notice.empty()) inspector.text(state.notice);
         inspector.endWindow();
     }
@@ -271,17 +364,25 @@ void recreateSoundscape(std::unique_ptr<Soundscape>& soundscape,
     for (const auto& [id, enabled] : directMonitor) soundscape->setDirectMonitor(id, enabled);
 }
 
-void applyToolbarAction(ToolbarAction action, WorkbenchInput& controls,
+void applyToolbarAction(const ToolbarResult& result, WorkbenchInput& controls,
                         Session& session, bool connected, ViewState& state,
+                        std::string& pendingFocusBoard,
                         bool& audioEnabled, std::unique_ptr<Soundscape>& soundscape,
                         const daemon::Frame& frame,
                         std::map<std::string, bool, std::less<>>& directMonitor,
                         std::string& selectedAudioSource) {
+    const ToolbarAction action = result.action;
     if (controls.keyboardFocused() && action != ToolbarAction::FocusKeyboard &&
         action != ToolbarAction::Audio && action != ToolbarAction::NextDevice &&
         action != ToolbarAction::DirectMonitor && action != ToolbarAction::Inspector &&
         action != ToolbarAction::None) {
         controls.setKeyboardFocus(false, session, connected, state);
+    }
+    if (controls.removeArmed() && action != ToolbarAction::Remove &&
+        action != ToolbarAction::Audio && action != ToolbarAction::NextDevice &&
+        action != ToolbarAction::DirectMonitor && action != ToolbarAction::Inspector &&
+        action != ToolbarAction::None) {
+        controls.setRemoveArmed(false, state);
     }
     switch (action) {
     case ToolbarAction::None: break;
@@ -292,6 +393,47 @@ void applyToolbarAction(ToolbarAction action, WorkbenchInput& controls,
     case ToolbarAction::Wire: controls.selectTool(Tool::Wire, state); break;
     case ToolbarAction::Probe: controls.selectTool(Tool::Probe, state); break;
     case ToolbarAction::NextPart: controls.nextPart(state); break;
+    case ToolbarAction::SelectPart: controls.selectPart(result.part, state); break;
+    case ToolbarAction::Remove:
+        controls.setRemoveArmed(!controls.removeArmed(), state);
+        break;
+    case ToolbarAction::SelectShell:
+        if (!connected) {
+            state.notice = "连接已断开，无法安装外壳。";
+        } else {
+            const auto applied = session.apply(daemon::SetBoardShell{
+                state.selectedBoard, std::string(result.shell)});
+            state.notice = applied.applied ? "已安装外壳。" : "该外壳无法安装在此板上。";
+        }
+        break;
+    case ToolbarAction::RemoveShell:
+        if (!connected) {
+            state.notice = "连接已断开，无法卸下外壳。";
+        } else {
+            const auto applied = session.apply(
+                daemon::SetBoardShell{state.selectedBoard, {}});
+            state.notice = applied.applied ? "已卸下外壳，接线已保留。" : "外壳无法卸下。";
+        }
+        break;
+    case ToolbarAction::AddBoard:
+        if (!connected) {
+            state.notice = "连接已断开，无法添加扩展洞洞板。";
+        } else {
+            sim::Board board = makeExpansionBoard(state.layout);
+            const std::string id = board.id;
+            const auto applied = session.apply(daemon::AddBoard{std::move(board)});
+            if (applied.applied) {
+                state.selectedBoard = id;
+                pendingFocusBoard = id;
+                state.notice = "已添加 36×24 扩展洞洞板。";
+            } else {
+                state.notice = "扩展洞洞板添加失败。";
+            }
+        }
+        break;
+    case ToolbarAction::SelectChannel:
+        controls.selectEntangledChannel(result.channel, state);
+        break;
     case ToolbarAction::NextBoard: controls.nextBoard(state); break;
     case ToolbarAction::Case: controls.toggleCaseMode(state); break;
     case ToolbarAction::Flip: controls.flipSelectedBoard(connected, state); break;
@@ -384,7 +526,9 @@ int main(int argc, char** argv) try {
 
     wyrm::imgui::Overlay inspector(desktop.device());
     wyrm::render2d::SpriteBatch sprites(desktop.device());
-    Toolbar toolbar(desktop.device(), options.font);
+    Toolbar toolbar(desktop.device(), options.font, [] {
+        return glfwGetClipboardString(nullptr);
+    });
     SceneView scene(renderer, options.componentDir);
     WorkbenchInput controls;
     wyrm::core::InputState input;
@@ -415,6 +559,15 @@ int main(int argc, char** argv) try {
         }));
     ViewState state = makeDefaultViewState(aspect, livingLayout);
     if (frame.layout) syncViewState(frame, state);
+    const auto partCatalog = Session::supportedPartCatalog();
+    if (!std::ranges::any_of(partCatalog, [&state](const sim::PartCatalogItem& item) {
+            return item.kind == state.placeKind;
+        })) {
+        const auto greenLed = std::ranges::find(
+            partCatalog, std::string_view{"led_green"}, &sim::PartCatalogItem::kind);
+        if (greenLed != partCatalog.end()) state.placeKind = std::string(greenLed->kind);
+        else if (!partCatalog.empty()) state.placeKind = std::string(partCatalog.front().kind);
+    }
     bool livingSelectionInitialized = false;
     if (livingLayout && state.boards.contains("terminal")) {
         state.selectedBoard = "terminal";
@@ -439,6 +592,7 @@ int main(int argc, char** argv) try {
     auto nextReconnect = previousFrameStart;
     bool renderedFirstFrame = false;
     double quantumRemainder = 0.0;
+    std::string pendingFocusBoard;
     constexpr double kQuantaPerSecond = 96'000.0 / 64.0;
     std::string noticeBeingShown = state.notice;
     float noticeRemaining = state.notice.empty() ||
@@ -468,6 +622,17 @@ int main(int argc, char** argv) try {
             state.layout.parts, [&state](const sim::Part& part) {
                 return part.kind == "keyboard" && part.board == state.selectedBoard;
             });
+        std::vector<std::string_view> shellOptions;
+        if (const auto shells = frame.compatibleShells.find(state.selectedBoard);
+            shells != frame.compatibleShells.end()) {
+            for (const std::string& shell : shells->second) shellOptions.push_back(shell);
+        }
+        std::vector<std::string_view> channelOptions;
+        channelOptions.reserve(frame.namedChannels.size());
+        for (const std::string& channel : frame.namedChannels) {
+            channelOptions.push_back(channel);
+        }
+        const sim::Board* selectedBoardLayout = findBoard(state.layout, state.selectedBoard);
         const ToolbarState toolbarState{
             .tool = state.tool,
             .caseMode = caseMode,
@@ -481,14 +646,21 @@ int main(int argc, char** argv) try {
             .directMonitor = monitored,
             .keyboardAvailable = keyboardAvailable,
             .keyboardFocused = controls.keyboardFocused(),
+            .shell = selectedBoardLayout ? std::string_view(selectedBoardLayout->shellAsset)
+                                         : std::string_view{},
+            .shellOptions = shellOptions,
+            .channel = controls.entangledChannel(),
+            .channelOptions = channelOptions,
+            .removeArmed = controls.removeArmed(),
         };
         const ToolbarResult toolbarResult = toolbar.update(
             input, extent, std::max(dt, 1.0f / 60.0f), toolbarState);
         controls.setUiPointerCaptured(toolbarResult.captured);
+        controls.setUiKeyboardCaptured(toolbarResult.keyboardCaptured);
 
         try {
-            applyToolbarAction(toolbarResult.action, controls, session, connected,
-                               state, audioEnabled, soundscape, frame,
+            applyToolbarAction(toolbarResult, controls, session, connected,
+                               state, pendingFocusBoard, audioEnabled, soundscape, frame,
                                directMonitor, selectedAudioSource);
             const InteractionFeedback feedback = controls.update(
                 input, extent, dt, session, connected, state);
@@ -526,6 +698,11 @@ int main(int argc, char** argv) try {
             try {
                 frame = session.poll(state.probe);
                 syncViewState(frame, state);
+                if (!pendingFocusBoard.empty() &&
+                    state.boards.contains(pendingFocusBoard)) {
+                    controls.focusBoard(state, pendingFocusBoard);
+                    pendingFocusBoard.clear();
+                }
                 if (!livingSelectionInitialized &&
                     findBoard(state.layout, "terminal") != nullptr) {
                     state.selectedBoard = "terminal";
@@ -580,6 +757,7 @@ int main(int argc, char** argv) try {
         (void)desktop.present();
         std::this_thread::sleep_until(frameStart + std::chrono::nanoseconds{16'666'667});
     }
+    controls.releaseHeldInputs(session, state);
     if (soundscape) soundscape->stopDevice();
     desktop.drain();
     return 0;

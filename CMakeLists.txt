@@ -51,6 +51,12 @@ if(BUILD_TESTING)
     target_compile_options(bitling_desk_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME desk COMMAND bitling_desk_tests)
 
+    add_executable(bitling_desk_parts_tests tests/desk_parts.cpp)
+    target_link_libraries(bitling_desk_parts_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_desk_parts_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME desk_parts COMMAND bitling_desk_parts_tests)
+
     add_executable(bitling_fantasy_tests tests/fantasy.cpp)
     target_link_libraries(bitling_fantasy_tests PRIVATE bitling_sim)
     target_compile_options(bitling_fantasy_tests PRIVATE
@@ -114,6 +120,19 @@ if(BUILD_TESTING)
         -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME soc_devices COMMAND bitling_soc_devices_tests)
 
+    add_executable(bitling_bus_tests tests/buses.cpp)
+    target_link_libraries(bitling_bus_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_bus_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_dependencies(bitling_bus_tests
+        bitling_firmware_bus_test
+        bitling_firmware_i2c_test
+    )
+    add_test(NAME buses
+        COMMAND bitling_bus_tests
+            "${PROJECT_BINARY_DIR}/firmware/bus_test.elf"
+            "${PROJECT_BINARY_DIR}/firmware/i2c_test.elf")
+
     add_executable(bitling_parts_tests tests/parts.cpp)
     target_link_libraries(bitling_parts_tests PRIVATE bitling_sim)
     target_compile_options(bitling_parts_tests PRIVATE
@@ -125,6 +144,15 @@ if(BUILD_TESTING)
     target_compile_options(bitling_wave_units_tests PRIVATE
         -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME wave_units COMMAND bitling_wave_units_tests)
+
+    add_executable(bitling_wave_desk_tests tests/wave_desk.cpp)
+    target_link_libraries(bitling_wave_desk_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_wave_desk_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_dependencies(bitling_wave_desk_tests bitling_firmware_synth)
+    add_test(NAME wave_desk
+        COMMAND bitling_wave_desk_tests
+            "${PROJECT_BINARY_DIR}/firmware/synth.elf")
 
     add_executable(bitling_session_tests tests/session.cpp)
     target_link_libraries(bitling_session_tests PRIVATE bitling_workbench_session)

@@ -1,0 +1,29 @@
+{
+  "id": "led_white",
+  "mesh": "led_white.glb",
+  "pins": [
+    "pin_0",
+    "pin_1"
+  ],
+  "anchors": {
+    "pin_0": [
+      -0.0127,
+      0,
+      0
+    ],
+    "pin_1": [
+      0.0127,
+      0,
+      0
+    ],
+    "led_0": [
+      0,
+      0.118,
+      0
+    ]
+  },
+  "pin_names": {
+    "pin_0": "A",
+    "pin_1": "K"
+  }
+}

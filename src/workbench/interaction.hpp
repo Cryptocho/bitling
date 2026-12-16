@@ -44,14 +44,25 @@ public:
     void nextPart(ViewState& state);
     void nextBoard(ViewState& state);
     void toggleCaseMode(ViewState& state);
+    void setRemoveArmed(bool armed, ViewState& state);
+    [[nodiscard]] bool removeArmed() const noexcept;
+    void selectPart(std::string_view kind, ViewState& state);
+    void selectEntangledChannel(std::string_view channelId, ViewState& state);
+    [[nodiscard]] std::string_view entangledChannel() const noexcept;
+    [[nodiscard]] bool removePart(Session& session, bool connected,
+                                  ViewState& state, std::string_view id);
     void flipSelectedBoard(bool connected, ViewState& state);
     void toggleSelectedPower(Session& session, bool connected, ViewState& state);
     void setKeyboardFocus(bool focused, Session& session, bool connected,
                           ViewState& state);
     [[nodiscard]] bool keyboardFocused() const noexcept;
+    void releaseHeldInputs(Session& session, ViewState& state,
+                           bool clearKeyboardFocus = true);
     void resetCamera(ViewState& state);
+    void focusBoard(ViewState& state, std::string_view board);
 
     void setUiPointerCaptured(bool captured) noexcept;
+    void setUiKeyboardCaptured(bool captured) noexcept;
 
 private:
     enum class Gesture : std::uint8_t {
@@ -64,6 +75,7 @@ private:
         Button,
         KeyboardKey,
         Pot,
+        Encoder,
     };
 
     struct ControlHit final {
@@ -122,7 +134,12 @@ private:
                                 ViewState& state);
     [[nodiscard]] std::optional<ControlHit> controlAtScreen(
         const ViewState& state, wyrm::core::Extent2D viewport, glm::vec2 pixel,
-        std::string_view kind, float capHeight, float radius) const;
+        std::string_view kind, float capHeight, float radius,
+        float centerX = 0.0f, float centerZ = 0.0f) const;
+    [[nodiscard]] std::optional<ControlHit> switchAtScreen(
+        const ViewState& state, wyrm::core::Extent2D viewport, glm::vec2 pixel,
+        std::string_view kind, float capHeight, float centerZ,
+        float halfTravelX, float radius) const;
     [[nodiscard]] std::optional<KeyboardHit> keyboardAtScreen(
         const ViewState& state, wyrm::core::Extent2D viewport,
         glm::vec2 pixel) const;
@@ -137,6 +154,8 @@ private:
 
     bool cameraInitialized_ = false;
     bool uiPointerCaptured_ = false;
+    bool removeArmed_ = false;
+    bool uiKeyboardCaptured_ = false;
     bool gestureMoved_ = false;
     float yaw_ = 0.0f;
     float elevation_ = glm::radians(53.0f);
@@ -153,6 +172,8 @@ private:
     std::string draggedBoard_;
     sim::Transform dragBoardTransform_{};
     std::string draggedPot_;
+    std::string draggedEncoder_;
+    float encoderDragPixels_ = 0.0f;
     float potStartValue_ = 0.5f;
     float potLastSentValue_ = 0.5f;
     std::optional<sim::Pad> activePad_;
@@ -165,6 +186,7 @@ private:
     bool keyboardFocused_ = false;
     std::string keyboardFocusPart_;
     std::map<wyrm::core::Key, HostKeyState> hostKeysDown_;
+    std::string entangledChannel_;
     Gesture gesture_ = Gesture::None;
     std::optional<FlipAnimation> flipAnimation_;
     std::optional<CameraAnimation> cameraAnimation_;

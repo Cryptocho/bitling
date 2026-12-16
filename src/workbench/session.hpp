@@ -8,7 +8,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bitling::workbench {
@@ -30,6 +32,12 @@ class Session final {
 public:
     [[nodiscard]] static Session embedded(EmbeddedConfig config);
     [[nodiscard]] static Session socket(std::filesystem::path socketPath);
+    [[nodiscard]] static std::span<const sim::PartCatalogItem>
+    supportedPartCatalog() noexcept;
+    [[nodiscard]] static std::vector<sim::PartLeadOffset> partLeadOffsets(
+        std::string_view kind);
+    [[nodiscard]] static bool validChannelName(
+        std::string_view channelId) noexcept;
 
     Session(Session&&) noexcept;
     Session& operator=(Session&&) noexcept;

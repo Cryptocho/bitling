@@ -9,10 +9,10 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace bitling::workbench {
@@ -57,11 +57,14 @@ void audioCallback(ma_device* device, void* output, const void*,
 } // namespace
 
 struct SpatialAudioMixer::Impl final {
+    enum class SlotState : std::uint8_t { Free, Reserved, Active, Retiring };
+
     struct Source final {
         std::array<float, ringCapacitySamples> samples{};
         std::atomic<std::uint64_t> readPosition{0};
         std::atomic<std::uint64_t> writePosition{0};
-        std::atomic<bool> active{false};
+        std::atomic<SlotState> state{SlotState::Free};
+        std::atomic<std::uint32_t> generation{0};
 
         std::atomic<float> x{0.0f};
         std::atomic<float> y{0.0f};
@@ -83,8 +86,7 @@ struct SpatialAudioMixer::Impl final {
     };
 
     [[nodiscard]] static std::size_t checkedCapacity(std::size_t value) {
-        if (value == 0 ||
-            value > std::numeric_limits<AudioEmitterId>::max()) {
+        if (value == 0 || value > std::numeric_limits<std::uint32_t>::max()) {
             throw std::invalid_argument("audio emitter capacity is out of range");
         }
         return value;
@@ -95,21 +97,29 @@ struct SpatialAudioMixer::Impl final {
           sources(std::make_unique<Source[]>(capacity)), gains(capacity) {}
 
     [[nodiscard]] Source* source(AudioEmitterId id) noexcept {
-        if (id >= capacity) {
+        if (id.generation == 0 || id.slot >= capacity) {
             return nullptr;
         }
-        Source& candidate = sources[id];
-        return candidate.active.load(std::memory_order_acquire) ? &candidate
-                                                                 : nullptr;
+        Source& candidate = sources[id.slot];
+        return candidate.state.load(std::memory_order_acquire) ==
+                       SlotState::Active &&
+                       candidate.generation.load(std::memory_order_acquire) ==
+                           id.generation
+                   ? &candidate
+                   : nullptr;
     }
 
     [[nodiscard]] const Source* source(AudioEmitterId id) const noexcept {
-        if (id >= capacity) {
+        if (id.generation == 0 || id.slot >= capacity) {
             return nullptr;
         }
-        const Source& candidate = sources[id];
-        return candidate.active.load(std::memory_order_acquire) ? &candidate
-                                                                 : nullptr;
+        const Source& candidate = sources[id.slot];
+        return candidate.state.load(std::memory_order_acquire) ==
+                       SlotState::Active &&
+                       candidate.generation.load(std::memory_order_acquire) ==
+                           id.generation
+                   ? &candidate
+                   : nullptr;
     }
 
     void publishPosition(Source& target, glm::vec3 position) noexcept {
@@ -219,8 +229,9 @@ struct SpatialAudioMixer::Impl final {
     const std::size_t capacity;
     std::unique_ptr<Source[]> sources;
     std::vector<Gains> gains;
-    std::size_t createdEmitters = 0;
-    std::mutex createMutex;
+    // Control-side removal marks the slot Retiring, then waits for any
+    // in-flight render to finish before resetting its SPSC cursors.
+    std::atomic<std::uint32_t> renderReaders{0};
 
     std::atomic<float> listenerX{0.0f};
     std::atomic<float> listenerY{0.0f};
@@ -244,7 +255,8 @@ SpatialAudioMixer::~SpatialAudioMixer() {
     stopDevice();
 }
 
-AudioEmitterId SpatialAudioMixer::createEmitter(AudioEmitterParams params) {
+std::optional<AudioEmitterId> SpatialAudioMixer::createEmitter(
+    AudioEmitterParams params) {
     if (!finite(params.position) || !std::isfinite(params.gain) ||
         params.gain < 0.0f || !std::isfinite(params.minDistance) ||
         !std::isfinite(params.maxDistance) ||
@@ -253,20 +265,61 @@ AudioEmitterId SpatialAudioMixer::createEmitter(AudioEmitterParams params) {
         throw std::invalid_argument("invalid spatial audio emitter parameters");
     }
 
-    std::lock_guard lock(impl_->createMutex);
-    if (impl_->createdEmitters >= impl_->capacity) {
-        throw std::length_error("audio emitter capacity reached");
+    for (std::size_t i = 0; i < impl_->capacity; ++i) {
+        Impl::Source& source = impl_->sources[i];
+        auto expected = Impl::SlotState::Free;
+        if (!source.state.compare_exchange_strong(
+                expected, Impl::SlotState::Reserved, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+            continue;
+        }
+        std::uint32_t generation =
+            source.generation.load(std::memory_order_relaxed) + 1;
+        if (generation == 0) {
+            generation = 1;
+        }
+        source.generation.store(generation, std::memory_order_relaxed);
+        source.readPosition.store(0, std::memory_order_relaxed);
+        source.writePosition.store(0, std::memory_order_relaxed);
+        source.underrunSamples.store(0, std::memory_order_relaxed);
+        source.overrunSamples.store(0, std::memory_order_relaxed);
+        impl_->publishPosition(source, params.position);
+        source.gain.store(params.gain, std::memory_order_relaxed);
+        source.minDistance.store(params.minDistance, std::memory_order_relaxed);
+        source.maxDistance.store(params.maxDistance, std::memory_order_relaxed);
+        source.rolloff.store(params.rolloff, std::memory_order_relaxed);
+        source.directMonitor.store(params.directMonitor,
+                                   std::memory_order_relaxed);
+        source.state.store(Impl::SlotState::Active, std::memory_order_release);
+        return AudioEmitterId{static_cast<std::uint32_t>(i), generation};
     }
-    const auto id = static_cast<AudioEmitterId>(impl_->createdEmitters++);
-    Impl::Source& source = impl_->sources[id];
-    impl_->publishPosition(source, params.position);
-    source.gain.store(params.gain, std::memory_order_relaxed);
-    source.minDistance.store(params.minDistance, std::memory_order_relaxed);
-    source.maxDistance.store(params.maxDistance, std::memory_order_relaxed);
-    source.rolloff.store(params.rolloff, std::memory_order_relaxed);
-    source.directMonitor.store(params.directMonitor, std::memory_order_relaxed);
-    source.active.store(true, std::memory_order_release);
-    return id;
+    return std::nullopt;
+}
+
+void SpatialAudioMixer::removeEmitter(AudioEmitterId emitter) noexcept {
+    if (emitter.generation == 0 || emitter.slot >= impl_->capacity) {
+        return;
+    }
+    Impl::Source& source = impl_->sources[emitter.slot];
+    if (source.generation.load(std::memory_order_acquire) !=
+        emitter.generation) {
+        return;
+    }
+    auto expected = Impl::SlotState::Active;
+    if (!source.state.compare_exchange_strong(
+            expected, Impl::SlotState::Retiring, std::memory_order_seq_cst,
+            std::memory_order_relaxed)) {
+        return;
+    }
+
+    while (impl_->renderReaders.load(std::memory_order_seq_cst) != 0) {
+        std::this_thread::yield();
+    }
+    source.readPosition.store(0, std::memory_order_relaxed);
+    source.writePosition.store(0, std::memory_order_relaxed);
+    source.underrunSamples.store(0, std::memory_order_relaxed);
+    source.overrunSamples.store(0, std::memory_order_relaxed);
+    source.state.store(Impl::SlotState::Free, std::memory_order_seq_cst);
 }
 
 void SpatialAudioMixer::setEmitterPosition(AudioEmitterId emitter,
@@ -343,6 +396,7 @@ void SpatialAudioMixer::setListener(glm::vec3 position, glm::vec3 forward,
 
 void SpatialAudioMixer::renderStereo48k(
     std::span<float> interleavedStereo) noexcept {
+    impl_->renderReaders.fetch_add(1, std::memory_order_seq_cst);
     const glm::vec3 listenerPosition{
         impl_->listenerX.load(std::memory_order_relaxed),
         impl_->listenerY.load(std::memory_order_relaxed),
@@ -358,7 +412,8 @@ void SpatialAudioMixer::renderStereo48k(
 
     for (std::size_t i = 0; i < impl_->capacity; ++i) {
         const Impl::Source& source = impl_->sources[i];
-        if (source.active.load(std::memory_order_acquire)) {
+        if (source.state.load(std::memory_order_seq_cst) ==
+            Impl::SlotState::Active) {
             impl_->gains[i] = impl_->calculateGains(
                 source, listenerPosition, listenerForward, listenerUp);
         } else {
@@ -386,6 +441,7 @@ void SpatialAudioMixer::renderStereo48k(
     if ((interleavedStereo.size() & 1U) != 0) {
         interleavedStereo.back() = 0.0f;
     }
+    impl_->renderReaders.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 AudioEmitterStats

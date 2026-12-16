@@ -31,6 +31,33 @@ void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+// The perfboards have geometry, not a separate glTF anchor per hole. Check the
+// circular bore on *both* faces at each simulated pad, including the corners.
+void checkBores(const wyrm::assets::ModelData& model, const wyrm::render3d::SkeletonPose& pose,
+                const sim::Board& board) {
+    const float pitch = 10 * board.pitchMeters;
+    std::vector<unsigned> faces(board.gridWidth * board.gridHeight);
+    for (std::size_t i = 0; i < model.nodes.size(); ++i) {
+        for (const auto instance : model.nodes[i].primitives) {
+            for (const auto& vertex : model.primitives.at(instance.primitive).mesh.vertices) {
+                const auto p = pose.nodeWorldMatrices[i] * glm::vec4(vertex.position, 1);
+                const int x = std::lround(p.x / pitch + (board.gridWidth - 1) * .5f);
+                const int z = std::lround(p.z / pitch + (board.gridHeight - 1) * .5f);
+                if (x < 0 || x >= board.gridWidth || z < 0 || z >= board.gridHeight) continue;
+                const auto center = worldUnits(sim::gridToBoardMeters(board, x, z));
+                const float dx = p.x - center.x, dz = p.z - center.z;
+                if (std::abs(std::hypot(dx, dz) - .005f) > .0001f) continue;
+                const unsigned quadrant = (dx > 0) + 2 * (dz > 0);
+                auto& mask = faces[z * board.gridWidth + x];
+                if (std::abs(p.y) < .001f) mask |= 1u << quadrant;
+                if (std::abs(p.y + .016f) < .001f) mask |= 16u << quadrant;
+            }
+        }
+    }
+    require(std::ranges::all_of(faces, [](unsigned m) { return m == 255; }),
+            board.substrateAsset + ": perforations do not match both faces of the grid");
+}
+
 void checkKit(const fs::path& dir, const sim::Layout& layout) {
     std::set<std::tuple<std::string, int, int>> holes;
     for (const auto& entry : fs::directory_iterator(dir)) {
@@ -42,17 +69,35 @@ void checkKit(const fs::path& dir, const sim::Layout& layout) {
         const auto desc = nlohmann::json::parse(input);
         require(desc.at("id") == id && desc.at("mesh") == path.filename().string(), id + ": wrong mesh");
         const auto& anchors = desc.at("anchors");
-        for (const std::string pin : desc.at("pins"))
+        const auto& pins = desc.at("pins");
+        for (const std::string pin : pins)
             require(anchors.contains(pin), id + ": no position declared for " + pin);
+        if ((desc.contains("pin_names") || id.starts_with("BL-")) && !pins.empty()) {
+            const auto leads = sim::Circuit::partLeadOffsets(id);
+            require(leads.size() == pins.size(), id + ": electrical lead count differs from model");
+            for (const auto& lead : leads) {
+                const std::string pin = pins.at(lead.assetPinIndex);
+                const auto& xyz = anchors.at(pin);
+                const float pitch = 10 * sim::kPadPitchMeters;
+                require((!desc.contains("pin_names") || desc.at("pin_names").at(pin) == lead.terminalName) &&
+                            std::abs(xyz[0].get<float>() - lead.xHoles * pitch) < 1e-5f &&
+                            std::abs(xyz[2].get<float>() - lead.zHoles * pitch) < 1e-5f,
+                        id + "/" + pin + ": terminal label or footprint mismatch");
+            }
+        }
         if (id == "scope_case") {
             for (const char* name : {"board_mount", "cutout_display_0", "cutout_ctrl_0", "cutout_port_0"})
                 require(anchors.contains(name), id + ": missing " + name);
         }
-        if (id == "led") require(anchors.contains("led_0"), "missing LED lens");
+        if (id == "led" || id.starts_with("led_") || id == "ether_sense")
+            require(anchors.contains("led_0"), id + ": missing LED lens");
         if (id == "oled" || id == "terminal_display" || id == "tft")
             require(anchors.contains("display_0"), id + ": missing display face");
         if (id == "button" || id == "pet_button") require(anchors.contains("ctrl_btn_0"), "missing button cap");
-        if (id == "pot") require(anchors.contains("ctrl_knob_0"), "missing knob");
+        if (id == "pot" || id == "encoder") require(anchors.contains("ctrl_knob_0"), id + ": missing knob");
+        if (id == "regulator" || id == "toggle") require(anchors.contains("ctrl_sw_0"), id + ": missing switch");
+        if (id == "host_audio_out") require(anchors.contains("sound_0"), "missing audio jack");
+        if (id == "host_uart") require(anchors.contains("port_0"), "missing serial port");
         if (id == "pet_case" || id == "synth_case") {
             for (const char* name : {"board_mount", "cutout_ctrl_0", "cutout_ctrl_1", "cutout_ctrl_2",
                                      "cutout_sound_0"})
@@ -82,6 +127,15 @@ void checkKit(const fs::path& dir, const sim::Layout& layout) {
 
         const auto model = wyrm::assets::loadGlb(path);
         const auto pose = wyrm::render3d::sampleAnimation(model.skeleton, {}, 0);
+        if (id == "perfboard" || id == "perfboard_36x24") {
+            sim::Board board;
+            board.substrateAsset = id;
+            if (id == "perfboard_36x24") {
+                board.gridWidth = 36;
+                board.gridHeight = 24;
+            }
+            checkBores(model, pose, board);
+        }
         for (const auto& node : model.nodes) {
             if (!node.name.starts_with("pin_")) continue;
             require(anchors.contains(node.name), id + ": undeclared GLB pin " + node.name);
@@ -122,11 +176,152 @@ const auto& draw(const wyrm::Scene& scene, const std::string& name) {
     return *it;
 }
 
+void checkPreview(SceneView& view, ViewState& state) {
+    const auto& board = state.layout.boards.front();
+    auto& part = state.previewComponent.emplace();
+    part.id = "preview";
+    part.kind = "led_amber";
+    part.board = board.id;
+    part.transform.positionMeters = sim::gridToBoardMeters(board, board.gridWidth - 1, board.gridHeight - 1.5f);
+    part.transform.rotationRadians.y = sim::yawForQuarterTurns(1);
+    state.hover = Pad{board.id, board.gridWidth - 1, board.gridHeight - 1};
+    state.tool = Tool::Place;
+    const auto& scene = view.update(state);
+    const auto local = glm::inverse(state.boards.at(board.id).pose) * draw(scene, "preview/led_0").transform;
+    for (int i = 0; i < 2; ++i) {
+        // Recover the two bent legs from the lens origin. The rotated pair must
+        // enter the last column's final two holes, even after a board rotation.
+        const auto pin = local * glm::vec4(i ? .0127f : -.0127f, -.118f, 0, 1);
+        const auto pad = sim::gridToBoardMeters(board, board.gridWidth - 1, board.gridHeight - 2 + i);
+        require(glm::distance(glm::vec3(pin), worldUnits(pad)) < 1e-5f, "preview misses last column");
+        const auto center = glm::vec3(state.boards.at(board.id).pose * pin);
+        require(std::ranges::any_of(scene.debugLines.lines, [&](const auto& line) {
+            return glm::distance(line.from, center) < .012f;
+        }), "preview omitted a lead marker");
+    }
+    // Parts also supplied by an assembly must not duplicate their pin rings.
+    const auto linesPerPin = scene.debugLines.lines.size() / 2;
+    for (const char* kind : {"host_uart", "oled", "BL-M0", "BL-DSP1", "BL-SOC1"}) {
+        part.kind = kind;
+        part.transform = {};
+        const bool dip = part.kind == "BL-M0" || part.kind == "BL-DSP1";
+        part.transform.positionMeters = sim::gridToBoardMeters(board, 9.5f, dip ? 6.f : 6.5f);
+        const auto& preview = view.update(state);
+        require(std::ranges::any_of(preview.objects, [](const auto& object) {
+                    return object.name.starts_with("preview/");
+                }) && preview.debugLines.lines.size() == linesPerPin * sim::Circuit::partLeadOffsets(kind).size(),
+                part.kind + ": missing preview or duplicate contact markers");
+    }
+    state.hover.reset();
+    state.tool = Tool::Hand;
+    state.previewComponent.reset();
+}
+
 Pixel projected(std::span<const Pixel> rgba, glm::vec4 clip) {
     const int u = int((clip.x / clip.w + 1) * extent.width * .5f);
     const int v = int((clip.y / clip.w + 1) * extent.height * .5f);
     require(u >= 0 && u < int(extent.width) && v >= 0 && v < int(extent.height), "display cropped");
     return rgba[v * extent.width + u];
+}
+
+void checkWorkshop(SceneView& view, wyrm::render3d::Renderer& renderer, wyrm::graphics::Device& device) {
+    bitling::Desk desk;
+    sim::Circuit circuit(desk);
+    sim::Board board;
+    board.id = "large";
+    board.gridWidth = 36;
+    board.gridHeight = 24;
+    board.substrateAsset = "perfboard_36x24";
+    board.transform = {{0, .006f, 0}, {0, .14f, 0}};
+    require(circuit.addBoard(board), "36x24 board rejected");
+    auto add = [&](const std::string& kind, float x, float z) {
+        sim::Part part;
+        part.id = kind;
+        part.kind = kind;
+        part.board = board.id;
+        part.transform.positionMeters = sim::gridToBoardMeters(board, x, z);
+        part.normalizedValue = 0;
+        require(circuit.addPart(part), kind + ": installation failed");
+    };
+    add("regulator", 4, 6);
+    add("toggle", 11, 6);
+    add("encoder", 17, 6);
+    add("led_green", 24.5f, 6);
+    add("led_rgb", 30.5f, 6);
+    add("resistor", 30, 11);
+    add("74HC595", 6.5f, 15.5f);
+    add("gate_xor", 15, 16);
+    add("host_audio_out", 20, 20);
+    add("resistor_1k", 24, 16);
+    add("header_female", 31, 16);
+
+    auto state = makeDefaultViewState();
+    state.camera.target = {0, .08f, 0};
+    state.camera.position = {0, 1.3f, .7f};
+    daemon::CaptureRequest request;
+    auto refresh = [&](unsigned quanta = 1) -> const wyrm::Scene& {
+        desk.step(quanta);
+        request.quanta += quanta;
+        syncViewState(daemon::capture(desk, circuit, request), state);
+        return view.update(state);
+    };
+    const auto& initial = refresh();
+    const auto green = draw(initial, "led_green/led_0");
+    const auto lever = draw(initial, "toggle/ctrl_sw_0").transform;
+    const auto dial = draw(initial, "encoder/ctrl_knob_0").transform;
+    const auto slider = draw(initial, "regulator/ctrl_sw_0").transform;
+    checkPreview(view, state);
+    using bitling::Pin;
+    auto connect = [&](bitling::PinRef from, bitling::PinRef to) {
+        require(circuit.connect(from, to), "workshop wire rejected");
+    };
+    connect({board.id, Pin::Vcc}, {"resistor_1k", Pin::A});
+    connect({"resistor_1k", Pin::B}, {"led_green", Pin::A});
+    connect({"led_green", Pin::B}, {board.id, Pin::Gnd});
+    // Common cathode: drive only the red die via the physical R/K contacts.
+    const auto rgbPin = [&](int index) { return circuit.pinAt({board.id, 29 + index, 6}).value(); };
+    connect({board.id, Pin::Vcc}, {"resistor", Pin::A});
+    connect({"resistor", Pin::B}, rgbPin(0));
+    connect(rgbPin(1), {board.id, Pin::Gnd});
+    require(circuit.setPartValue("toggle", 1) && circuit.setPartValue("regulator", 1) &&
+            circuit.rotateEncoder("encoder", 5), "workshop control edit rejected");
+    const auto& powered = refresh();
+    const auto moved = draw(powered, "toggle/ctrl_sw_0").transform;
+    require(glm::distance(moved[1], glm::rotate(lever, glm::radians(-36.f), {0, 0, 1})[1]) < .0001f &&
+            moved[3] == lever[3], "toggle missed its pivot");
+    const auto turned = draw(powered, "encoder/ctrl_knob_0").transform;
+    require(glm::distance(turned[0], glm::rotate(dial, glm::radians(-90.f), {0, 1, 0})[0]) < .0001f &&
+            turned[3] == dial[3], "encoder did not advance five clockwise detents");
+    require(glm::distance(draw(powered, "regulator/ctrl_sw_0").transform[3],
+                          slider[3] + slider[0] * .0244f) < .0001f, "regulator missed on position");
+    require(draw(powered, "led_green/led_0").material != green.material, "LED missed current");
+    renderer.renderFrame(powered);
+    const auto clip = state.camera.projection(float(extent.width) / extent.height) * state.camera.view();
+    const auto rgba = device.pixels();
+    const auto pixel = projected(rgba, clip * green.transform[3]);
+    require(pixel.g > pixel.r + 60 && pixel.g > pixel.b + 60, "green LED has wrong emission color");
+    const auto red = projected(rgba, clip * draw(powered, "led_rgb/led_0").transform[3]);
+    require(red.r > red.g + 60 && red.r > red.b + 60, "RGB did not follow red channel current");
+
+    // Bypass current limiting only on the green die. After one flash and a
+    // short puff, the independent red die should still be emitting.
+    const auto redLens = draw(powered, "led_rgb/led_0").material;
+    const auto count = powered.objects.size();
+    connect({board.id, Pin::Vcc}, rgbPin(2));
+    const auto& flash = refresh();
+    require(flash.objects.size() > count && draw(flash, "led_rgb/led_0").material != redLens,
+            "RGB overcurrent failed to flash and smoke");
+    const auto& settled = refresh(1500);
+    require(settled.objects.size() == count && draw(settled, "led_rgb/led_0").material == redLens,
+            "RGB fault replayed or extinguished a healthy channel");
+
+    // Imported names may refer to an unavailable asset. They are identifiers,
+    // not paths or permission to render a bench prop as a component.
+    state.layout.boards.front().shellAsset = "../unknown";
+    auto& invalid = state.layout.parts.emplace_back();
+    invalid.board = board.id;
+    invalid.kind = "mat";
+    require(view.update(state).objects.size() == count, "unsupported asset ID changed the desk");
 }
 
 // Sampling the actual projected guest cells catches stale, mirrored or swapped screens.
@@ -251,6 +446,19 @@ void checkReadback(Session& session, ViewState state, const fs::path& output, bo
               << " LED=" << red << " translucent=" << shell << '\n';
 
     if (living) {
+        // Detaching the plastic must not turn the scope into a different
+        // instrument, or move internal leads to the component side.
+        const auto bareCount = view.update(state).objects.size();
+        require(session.apply(daemon::SetBoardShell{"dsp1", ""}).applied, "shell removal rejected");
+        syncViewState(session.poll(), state);
+        const auto& detached = view.update(state);
+        require(detached.objects.size() == bareCount &&
+                draw(detached, "oled-dsp1/display_0").material == scopeScreen,
+                "shell removal changed scope wiring or display");
+        require(session.apply(daemon::SetBoardShell{"dsp1", "scope_case"}).applied, "shell remount rejected");
+        syncViewState(session.poll(), state);
+        require(view.update(state).objects.size() > bareCount, "remounted shell is invisible");
+        state.boards.at("dsp1").caseMode = CaseMode::Off;
         checkPanel(device, renderer, view, state, "terminal-display", .352f, .264f);
         checkPanel(device, renderer, view, state, "radio-tft", .216f, .1728f);
         const auto& keyboard = view.update(state);
@@ -318,6 +526,8 @@ void checkReadback(Session& session, ViewState state, const fs::path& output, bo
     require(draw(underside, "oled-pet/display_0").transform[1].y < 0 &&
             draw(underside, "oled-dsp1/display_0").transform[1].y > 0, "wrong display flipped");
     capture(underside);
+    checkPreview(view, state);
+    if (living) checkWorkshop(view, renderer, device);
 }
 
 } // namespace

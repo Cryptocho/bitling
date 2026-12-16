@@ -24,6 +24,7 @@ constexpr double kMinimumKeyboardHoldSeconds = 0.05;
 constexpr float kFocusDistance = 0.90f;
 constexpr float kPotPixelsPerTurn = 180.0f;
 constexpr float kPotSendStep = 0.01f;
+constexpr float kEncoderPixelsPerDetent = 8.0f;
 
 [[nodiscard]] const sim::Board* findBoard(const sim::Layout& layout,
                                            std::string_view id) {
@@ -31,8 +32,41 @@ constexpr float kPotSendStep = 0.01f;
     return found == layout.boards.end() ? nullptr : &*found;
 }
 
+[[nodiscard]] const sim::Part* findPart(const sim::Layout& layout,
+                                        std::string_view id) {
+    const auto found = std::ranges::find(layout.parts, id, &sim::Part::id);
+    return found == layout.parts.end() ? nullptr : &*found;
+}
+
+[[nodiscard]] const sim::Part* partAtPad(const sim::Layout& layout,
+                                         const sim::Pad& pad) {
+    const sim::Part* fixedPart = nullptr;
+    for (const sim::PadBinding& binding : layout.padBindings) {
+        if (binding.pad != pad) continue;
+        const sim::Part* part = findPart(layout, binding.ownerId);
+        if (!part) continue;
+        if (!part->fixed) return part;
+        fixedPart = part;
+    }
+    return fixedPart;
+}
+
 [[nodiscard]] glm::vec3 matrixPosition(const glm::mat4& pose) {
     return glm::vec3(pose[3]);
+}
+
+[[nodiscard]] float normalizedControlValue(const ViewState& state,
+                                           const sim::Part& part) {
+    const auto frame = state.parts.find(part.id);
+    return frame != state.parts.end() && frame->second.normalizedValue
+               ? *frame->second.normalizedValue : part.normalizedValue;
+}
+
+[[nodiscard]] std::string partDisplayName(std::string_view kind) {
+    const auto catalog = Session::supportedPartCatalog();
+    const auto item = std::ranges::find(
+        catalog, kind, &sim::PartCatalogItem::kind);
+    return item == catalog.end() ? std::string(kind) : std::string(item->nameZh);
 }
 
 [[nodiscard]] glm::vec3 cameraForward(const wyrm::render3d::Camera& camera) {
@@ -58,6 +92,33 @@ constexpr float kPotSendStep = 0.01f;
     upright.rotationRadians.x += angle;
     upright.positionMeters.y += boardFlipLift(angle, upright.rotationRadians.x - angle) * 0.1f;
     return upright;
+}
+
+[[nodiscard]] sim::Transform placementTransform(
+    const Session& session, const sim::Board& board, const sim::Pad& target,
+    std::string_view kind, std::uint8_t quarterTurns) {
+    sim::Transform transform;
+    const float yaw = sim::yawForQuarterTurns(quarterTurns);
+    transform.rotationRadians.y = yaw;
+
+    const auto leads = session.partLeadOffsets(kind);
+    if (leads.empty()) {
+        transform.positionMeters = sim::gridToBoardMeters(
+            board, static_cast<float>(target.x), static_cast<float>(target.z));
+        return transform;
+}
+
+    // Align the first semantic lead with the clicked hole. Rotating the
+    // fractional offsets before translating preserves even/odd half-grid
+    // footprints on boards of any supported size.
+    const float cosine = std::cos(yaw);
+    const float sine = std::sin(yaw);
+    const float leadX = cosine * leads.front().xHoles + sine * leads.front().zHoles;
+    const float leadZ = -sine * leads.front().xHoles + cosine * leads.front().zHoles;
+    transform.positionMeters = sim::gridToBoardMeters(
+        board, static_cast<float>(target.x) - leadX,
+        static_cast<float>(target.z) - leadZ);
+    return transform;
 }
 
 [[nodiscard]] std::optional<sim::Pad> padOnPart(const sim::Layout& layout,
@@ -181,7 +242,8 @@ std::optional<sim::Pad> WorkbenchInput::scopeAdcPad(const sim::Layout& layout) {
 
 std::optional<WorkbenchInput::ControlHit> WorkbenchInput::controlAtScreen(
     const ViewState& state, wyrm::core::Extent2D viewport, glm::vec2 pixel,
-    std::string_view kind, float capHeight, float radius) const {
+    std::string_view kind, float capHeight, float radius,
+    float centerX, float centerZ) const {
     if (viewport.empty()) return std::nullopt;
     const auto ray = state.camera.screenPointToRay(pixel, viewport);
     std::optional<ControlHit> closest;
@@ -197,8 +259,42 @@ std::optional<WorkbenchInput::ControlHit> WorkbenchInput::controlAtScreen(
         const float distance = (capHeight - origin.y) / direction.y;
         if (distance < 0.0f || (closest && distance >= closest->distance)) continue;
         const glm::vec3 local = origin + distance * direction;
-        if (local.x * local.x + local.z * local.z > radius * radius) continue;
-        const glm::vec3 world = glm::vec3(partPose * glm::vec4(0, capHeight, 0, 1));
+        const float x = local.x - centerX;
+        const float z = local.z - centerZ;
+        if (x * x + z * z > radius * radius) continue;
+        const glm::vec3 world = glm::vec3(
+            partPose * glm::vec4(centerX, capHeight, centerZ, 1));
+        closest = ControlHit{part, world, distance};
+    }
+    return closest;
+}
+
+std::optional<WorkbenchInput::ControlHit> WorkbenchInput::switchAtScreen(
+    const ViewState& state, wyrm::core::Extent2D viewport, glm::vec2 pixel,
+    std::string_view kind, float capHeight, float centerZ,
+    float halfTravelX, float radius) const {
+    if (viewport.empty()) return std::nullopt;
+    const auto ray = state.camera.screenPointToRay(pixel, viewport);
+    std::optional<ControlHit> closest;
+    for (const sim::Part& part : state.layout.parts) {
+        if (part.kind != kind) continue;
+        const auto boardView = state.boards.find(part.board);
+        if (boardView == state.boards.end() || boardView->second.underside) continue;
+        const float centerX = normalizedControlValue(state, part) >= 0.5f
+                                  ? halfTravelX : -halfTravelX;
+        const glm::mat4 partPose = boardView->second.pose * worldPose(part.transform);
+        const glm::mat4 inverse = glm::inverse(partPose);
+        const glm::vec3 origin = glm::vec3(inverse * glm::vec4(ray.origin, 1.0f));
+        const glm::vec3 direction = glm::vec3(inverse * glm::vec4(ray.direction, 0.0f));
+        if (std::abs(direction.y) < 1e-6f) continue;
+        const float distance = (capHeight - origin.y) / direction.y;
+        if (distance < 0.0f || (closest && distance >= closest->distance)) continue;
+        const glm::vec3 local = origin + distance * direction;
+        const float x = local.x - centerX;
+        const float z = local.z - centerZ;
+        if (x * x + z * z > radius * radius) continue;
+        const glm::vec3 world = glm::vec3(
+            partPose * glm::vec4(centerX, capHeight, centerZ, 1.0f));
         closest = ControlHit{part, world, distance};
     }
     return closest;
@@ -278,6 +374,7 @@ bool WorkbenchInput::apply(Session& session, ViewState& state,
 
 void WorkbenchInput::selectTool(Tool tool, ViewState& state) {
     if (state.boardTransitioning) return;
+    removeArmed_ = false;
     state.tool = tool;
     state.previewComponent.reset();
     if (tool == Tool::Wire) {
@@ -286,20 +383,25 @@ void WorkbenchInput::selectTool(Tool tool, ViewState& state) {
 }
 
 void WorkbenchInput::nextPart(ViewState& state) {
-    static constexpr std::array<std::string_view, 10> parts{
-        "led", "resistor", "button", "pet_button", "pot",
-        "speaker", "piezo", "echo_crystal", "chrono_cell", "entangled_pin"};
-    const auto current = std::ranges::find(parts, state.placeKind);
-    const std::size_t next = current == parts.end()
-                                 ? 0
-                                 : (static_cast<std::size_t>(current - parts.begin()) + 1) % parts.size();
-    state.placeKind = parts[next];
+    removeArmed_ = false;
+    const auto catalog = Session::supportedPartCatalog();
+    if (catalog.empty()) return;
+    const auto current = std::ranges::find(
+        catalog, state.placeKind, &sim::PartCatalogItem::kind);
+    const std::size_t index = current == catalog.end()
+        ? 0
+        : (static_cast<std::size_t>(current - catalog.begin()) + 1) % catalog.size();
+    state.placeKind = std::string(catalog[index].kind);
     state.tool = Tool::Place;
-    state.notice = "Click a component-side pad to place " + state.placeKind + ".";
+    state.notice = state.placeKind == "host_uart"
+                       ? "已选择主机串口桥；PTY 桥接须由守护进程单独授权。"
+                       : "已选择 " + partDisplayName(state.placeKind) +
+                             "，点击器件面放置。";
 }
 
 void WorkbenchInput::nextBoard(ViewState& state) {
     if (state.layout.boards.empty()) return;
+    removeArmed_ = false;
     const auto current = std::ranges::find(state.layout.boards, state.selectedBoard,
                                            &sim::Board::id);
     if (current == state.layout.boards.end() || std::next(current) == state.layout.boards.end()) {
@@ -312,6 +414,7 @@ void WorkbenchInput::nextBoard(ViewState& state) {
 void WorkbenchInput::toggleCaseMode(ViewState& state) {
     const auto board = state.boards.find(state.selectedBoard);
     if (board == state.boards.end()) return;
+    removeArmed_ = false;
     switch (board->second.caseMode) {
     case CaseMode::On: board->second.caseMode = CaseMode::XRay; break;
     case CaseMode::XRay: board->second.caseMode = CaseMode::Off; break;
@@ -319,7 +422,80 @@ void WorkbenchInput::toggleCaseMode(ViewState& state) {
     }
 }
 
+void WorkbenchInput::setRemoveArmed(bool armed, ViewState& state) {
+    if (state.boardTransitioning) return;
+    removeArmed_ = armed;
+    if (armed) {
+        state.tool = Tool::Hand;
+        state.previewComponent.reset();
+        state.notice = "点击器件焊盘拆除；Esc 取消。";
+    } else {
+        state.notice = "已取消拆件。";
+    }
+}
+
+bool WorkbenchInput::removeArmed() const noexcept {
+    return removeArmed_;
+}
+
+void WorkbenchInput::selectPart(std::string_view kind, ViewState& state) {
+    if (state.boardTransitioning || kind.empty()) return;
+    const auto catalog = Session::supportedPartCatalog();
+    if (std::ranges::find(catalog, kind, &sim::PartCatalogItem::kind) == catalog.end()) {
+        state.notice = "不支持放置此器件。";
+        return;
+    }
+    removeArmed_ = false;
+    state.placeKind = std::string(kind);
+    state.tool = Tool::Place;
+    state.previewComponent.reset();
+    state.notice = state.placeKind == "host_uart"
+                       ? "已选择主机串口桥；PTY 桥接须由守护进程单独授权。"
+                       : "已选择 " + partDisplayName(state.placeKind) +
+                             "，点击器件面放置。";
+}
+
+void WorkbenchInput::selectEntangledChannel(std::string_view channelId,
+                                            ViewState& state) {
+    if (!Session::validChannelName(channelId)) {
+        state.notice = "频道名称无效。";
+        return;
+    }
+    entangledChannel_ = std::string(channelId);
+    state.notice = "已选择频道 " + entangledChannel_ + "。";
+}
+
+std::string_view WorkbenchInput::entangledChannel() const noexcept {
+    return entangledChannel_;
+}
+
+bool WorkbenchInput::removePart(Session& session, bool connected,
+                                ViewState& state, std::string_view id) {
+    if (!connected) {
+        state.notice = "连接断开，无法拆除器件。";
+        return false;
+    }
+    const sim::Part* part = findPart(state.layout, id);
+    if (!part) {
+        state.notice = "未找到可拆除器件。";
+        return false;
+    }
+    if (part->fixed) {
+        state.notice = "固定器件不可拆除。";
+        return false;
+    }
+    const daemon::ApplyResult result = session.apply(daemon::RemovePart{part->id});
+    state.notice = result.applied ? "已拆除器件 " + part->id + "。"
+                                  : "器件拆除被拒绝。";
+    if (result.applied) {
+        removeArmed_ = false;
+        state.previewComponent.reset();
+    }
+    return result.applied;
+}
+
 void WorkbenchInput::flipSelectedBoard(bool connected, ViewState& state) {
+    removeArmed_ = false;
     if (!connected) {
         state.notice = "Disconnected: board edits are unavailable.";
         return;
@@ -331,6 +507,7 @@ void WorkbenchInput::flipSelectedBoard(bool connected, ViewState& state) {
 
 void WorkbenchInput::toggleSelectedPower(Session& session, bool connected,
                                          ViewState& state) {
+    removeArmed_ = false;
     if (!connected) {
         state.notice = "Disconnected: board power is unavailable.";
         return;
@@ -389,7 +566,53 @@ void WorkbenchInput::setKeyboardFocus(bool focused, Session& session, bool conne
     state.notice = "Terminal keyboard focused — type to the guest; Esc or F1 exits.";
 }
 
+void WorkbenchInput::releaseHeldInputs(Session& session, ViewState& state,
+                                       bool clearKeyboardFocus) {
+    const auto bestEffort = [&session](const daemon::Command& command) {
+        try {
+            (void)session.apply(command);
+        } catch (...) {
+            // A closing or unfocused socket may already be unavailable.
+        }
+    };
+    if (!heldButton_.empty()) {
+        bestEffort(daemon::SetButton{heldButton_, false});
+        heldButton_.clear();
+    }
+    if (!heldKeyboardPart_.empty()) {
+        bestEffort(daemon::SetKey{heldKeyboardPart_, heldKeyboardRow_,
+                                  heldKeyboardColumn_, false});
+        heldKeyboardPart_.clear();
+    }
+    for (const auto& [key, held] : hostKeysDown_) {
+        (void)key;
+        bestEffort(daemon::SetKey{held.part, held.row, held.column, false});
+    }
+    hostKeysDown_.clear();
+    heldKeyboardReleasePending_ = false;
+    if (clearKeyboardFocus) {
+        keyboardFocused_ = false;
+        keyboardFocusPart_.clear();
+    }
+    if (!draggedBoard_.empty()) {
+        if (const sim::Board* board = findBoard(state.layout, draggedBoard_)) {
+            const auto view = state.boards.find(draggedBoard_);
+            if (view != state.boards.end()) view->second.pose = worldPose(board->transform);
+        }
+    }
+    activePad_.reset();
+    draggedBoard_.clear();
+    draggedPot_.clear();
+    draggedEncoder_.clear();
+    encoderDragPixels_ = 0.0f;
+    gesture_ = Gesture::None;
+    state.start.reset();
+    state.cursor.reset();
+    state.previewComponent.reset();
+}
+
 void WorkbenchInput::resetCamera(ViewState& state) {
+    removeArmed_ = false;
     if (state.boardTransitioning) return;
     const bool living = findBoard(state.layout, "terminal") != nullptr;
     const wyrm::render3d::Camera camera = makeDefaultViewState(aspect_, living).camera;
@@ -399,6 +622,21 @@ void WorkbenchInput::resetCamera(ViewState& state) {
     target_ = camera.target;
     cameraAnimation_.reset();
     flipAnimation_.reset();
+}
+
+void WorkbenchInput::focusBoard(ViewState& state, std::string_view boardId) {
+    if (state.boardTransitioning) return;
+    const sim::Board* board = findBoard(state.layout, boardId);
+    if (!board || !state.boards.contains(std::string(boardId))) return;
+    beginFocus(state, boardId);
+    if (cameraAnimation_) {
+        const float width = static_cast<float>(board->gridWidth) *
+                            board->pitchMeters * 10.0f;
+        const float depth = static_cast<float>(board->gridHeight) *
+                            board->pitchMeters * 10.0f;
+        cameraAnimation_->toDistance =
+            std::max(kFocusDistance, std::max(width, depth) * 0.6f);
+    }
 }
 
 void WorkbenchInput::beginFlip(ViewState& state, std::string_view boardId,
@@ -510,6 +748,7 @@ void WorkbenchInput::handleKeys(const wyrm::core::InputState& input, Session& se
                                 bool connected, ViewState& state) {
     const auto pressed = [&input](wyrm::core::Key key) { return input.keyPressed(key); };
     releasePendingKeyboard(session, connected, state);
+    if (uiKeyboardCaptured_) return;
     if (!keyboardFocused_ && connected && !hostKeysDown_.empty()) {
         for (auto& [key, held] : hostKeysDown_) {
             (void)key;
@@ -543,6 +782,10 @@ void WorkbenchInput::handleKeys(const wyrm::core::InputState& input, Session& se
                 if (held != hostKeysDown_.end()) held->second.releasePending = true;
             }
         }
+        return;
+    }
+    if (pressed(wyrm::core::Key::Escape) && removeArmed_) {
+        setRemoveArmed(false, state);
         return;
     }
     if (pressed(wyrm::core::Key::F1)) {
@@ -611,6 +854,8 @@ void WorkbenchInput::cancelGesture(Session& session, bool connected, ViewState& 
     }
     activePad_.reset();
     draggedPot_.clear();
+    draggedEncoder_.clear();
+    encoderDragPixels_ = 0.0f;
     draggedBoard_.clear();
     gesture_ = Gesture::None;
     state.start.reset();
@@ -630,6 +875,26 @@ InteractionFeedback WorkbenchInput::update(
     if (!cameraInitialized_) initCamera(state.camera);
     state.heat = std::max(0.0f, state.heat - dt / 0.45f);
     if (state.heat <= 0.0f) state.hotPad.reset();
+
+    const bool leftButtonReset =
+        !input.mouseDown(wyrm::core::MouseButton::Left) &&
+        !input.mousePressed(wyrm::core::MouseButton::Left) &&
+        !input.mouseReleased(wyrm::core::MouseButton::Left);
+    const bool mouseInputReset = leftButtonReset &&
+        (!heldButton_.empty() ||
+         (!heldKeyboardPart_.empty() && !heldKeyboardReleasePending_) ||
+         (gesture_ != Gesture::None && gesture_ != Gesture::Button &&
+          gesture_ != Gesture::KeyboardKey));
+    const bool hostKeyReset = std::ranges::any_of(
+        hostKeysDown_, [&input](const auto& entry) {
+            const auto& [key, held] = entry;
+            return !held.releasePending && !input.keyDown(key) &&
+                   !input.keyPressed(key) && !input.keyReleased(key);
+        });
+    if (mouseInputReset || hostKeyReset) {
+        releaseHeldInputs(session, state, false);
+        state.notice = "窗口焦点已切换，已释放按键和按钮。";
+    }
 
     if (!connected && gesture_ != Gesture::None && gesture_ != Gesture::Button) {
         cancelGesture(session, false, state);
@@ -677,6 +942,9 @@ InteractionFeedback WorkbenchInput::update(
     std::optional<BoardHit> hit;
     std::optional<ControlHit> buttonHit;
     std::optional<ControlHit> potHit;
+    std::optional<ControlHit> encoderHit;
+    std::optional<ControlHit> toggleHit;
+    std::optional<ControlHit> regulatorHit;
     std::optional<KeyboardHit> keyboardHit;
     if (!uiPointerCaptured_) {
         hit = pickBoard(state.camera, state, viewport, pointer);
@@ -686,12 +954,23 @@ InteractionFeedback WorkbenchInput::update(
             if (!buttonHit) buttonHit = controlAtScreen(state, viewport, pointer,
                                                         "pet_button", 0.142f, 0.039f);
             potHit = controlAtScreen(state, viewport, pointer, "pot", 0.186f, 0.056f);
+            encoderHit = controlAtScreen(state, viewport, pointer,
+                                         "encoder", 0.1565f, 0.053f);
+            toggleHit = switchAtScreen(state, viewport, pointer,
+                                       "toggle", 0.164f, 0.0f, 0.019f, 0.04f);
+            regulatorHit = switchAtScreen(state, viewport, pointer,
+                                          "regulator", 0.0743f, 0.0298f,
+                                          0.0122f, 0.038f);
         }
     }
     state.hover = hit ? std::optional<sim::Pad>(hit->pad) : std::nullopt;
-    if (keyboardHit || buttonHit || potHit) {
+    if (keyboardHit || buttonHit || potHit || encoderHit ||
+        toggleHit || regulatorHit) {
         const sim::Part& part = keyboardHit ? keyboardHit->part
-                                    : buttonHit ? buttonHit->part : potHit->part;
+                                    : buttonHit ? buttonHit->part
+                                    : toggleHit ? toggleHit->part
+                                    : regulatorHit ? regulatorHit->part
+                                    : potHit ? potHit->part : encoderHit->part;
         state.hover = padOnPart(state.layout, part.id);
     }
 
@@ -709,24 +988,31 @@ InteractionFeedback WorkbenchInput::update(
         state.previewComponent->board = hit->pad.board;
         const sim::Board* board = findBoard(state.layout, hit->pad.board);
         if (board) {
-            float centerX = static_cast<float>(hit->pad.x);
-            float centerZ = static_cast<float>(hit->pad.z);
-            if (state.placeKind == "led") {
-                const float yaw = sim::yawForQuarterTurns(placeRotation_);
-                centerX += 0.5f * std::cos(yaw);
-                centerZ -= 0.5f * std::sin(yaw);
-            }
-            state.previewComponent->transform.positionMeters =
-                sim::gridToBoardMeters(*board, centerX, centerZ);
-            state.previewComponent->transform.rotationRadians.y =
-                sim::yawForQuarterTurns(placeRotation_);
+            state.previewComponent->transform =
+                placementTransform(session, *board, hit->pad,
+                                   state.placeKind, placeRotation_);
         }
     } else {
         state.previewComponent.reset();
     }
 
     if (input.mousePressed(wyrm::core::MouseButton::Left) && !uiPointerCaptured_) {
-        if (state.tool == Tool::Hand && keyboardHit) {
+        if (removeArmed_) {
+            const sim::Part* target = keyboardHit ? &keyboardHit->part
+                                      : buttonHit ? &buttonHit->part
+                                      : toggleHit ? &toggleHit->part
+                                      : regulatorHit ? &regulatorHit->part
+                                      : encoderHit ? &encoderHit->part
+                                      : potHit ? &potHit->part
+                                      : hit ? partAtPad(state.layout, hit->pad)
+                                            : nullptr;
+            if (target) {
+                state.selectedBoard = target->board;
+                (void)removePart(session, connected, state, target->id);
+            } else {
+                state.notice = "点击器件焊盘以拆除元件。";
+            }
+        } else if (state.tool == Tool::Hand && keyboardHit) {
             state.selectedBoard = keyboardHit->part.board;
             if (connected && apply(session, state,
                                    daemon::SetKey{keyboardHit->part.id, keyboardHit->row,
@@ -747,6 +1033,20 @@ InteractionFeedback WorkbenchInput::update(
                 heldButton_ = buttonHit->part.id;
                 gesture_ = Gesture::Button;
             }
+        } else if (state.tool == Tool::Hand && toggleHit) {
+            state.selectedBoard = toggleHit->part.board;
+            const bool enabled = normalizedControlValue(state, toggleHit->part) >= 0.5f;
+            (void)apply(session, state,
+                        daemon::SetSwitch{toggleHit->part.id, !enabled},
+                        enabled ? "已关闭拨动开关。" : "已开启拨动开关。",
+                        "拨动开关命令被拒绝。");
+        } else if (state.tool == Tool::Hand && regulatorHit) {
+            state.selectedBoard = regulatorHit->part.board;
+            const bool enabled = normalizedControlValue(state, regulatorHit->part) >= 0.5f;
+            (void)apply(session, state,
+                        daemon::SetSwitch{regulatorHit->part.id, !enabled},
+                        enabled ? "已关闭稳压器输出。" : "已开启稳压器输出。",
+                        "稳压器命令被拒绝。");
         } else if (state.tool == Tool::Hand && potHit) {
             state.selectedBoard = potHit->part.board;
             const auto partFrame = state.parts.find(potHit->part.id);
@@ -758,6 +1058,13 @@ InteractionFeedback WorkbenchInput::update(
             pressPosition_ = pointer;
             gestureMoved_ = false;
             gesture_ = Gesture::Pot;
+        } else if (state.tool == Tool::Hand && encoderHit) {
+            state.selectedBoard = encoderHit->part.board;
+            draggedEncoder_ = encoderHit->part.id;
+            encoderDragPixels_ = 0.0f;
+            pressPosition_ = pointer;
+            gestureMoved_ = false;
+            gesture_ = Gesture::Encoder;
         } else if (hit) {
             state.selectedBoard = hit->pad.board;
             pressPosition_ = pointer;
@@ -870,6 +1177,19 @@ InteractionFeedback WorkbenchInput::update(
         }
     }
 
+    if (gesture_ == Gesture::Encoder && !draggedEncoder_.empty() &&
+        input.mouseDown(wyrm::core::MouseButton::Left) && !uiPointerCaptured_) {
+        encoderDragPixels_ += input.mouseDelta().x;
+        if (glm::length(pointer - pressPosition_) > kPointerDragPixels) gestureMoved_ = true;
+        const int steps = static_cast<int>(encoderDragPixels_ /
+                                           kEncoderPixelsPerDetent);
+        if (steps != 0 && connected &&
+            apply(session, state, daemon::RotateEncoder{draggedEncoder_, steps},
+                  "编码器已转动。", "编码器命令被拒绝。")) {
+            encoderDragPixels_ -= steps * kEncoderPixelsPerDetent;
+        }
+    }
+
     if ((gesture_ == Gesture::Iron || gesture_ == Gesture::Wire ||
          gesture_ == Gesture::Probe) && activePad_ &&
         input.mouseDown(wyrm::core::MouseButton::Left) && !uiPointerCaptured_) {
@@ -949,22 +1269,24 @@ InteractionFeedback WorkbenchInput::update(
             } else if (!board->shellAsset.empty() && boardView->second.caseMode != CaseMode::Off) {
                 state.notice = "Open the board case before placing components.";
             } else {
-                float centerX = static_cast<float>(hit->pad.x);
-                float centerZ = static_cast<float>(hit->pad.z);
-                const float yaw = sim::yawForQuarterTurns(placeRotation_);
-                if (state.placeKind == "led") {
-                    centerX += 0.5f * std::cos(yaw);
-                    centerZ -= 0.5f * std::sin(yaw);
-                }
-                sim::Transform transform;
-                transform.positionMeters = sim::gridToBoardMeters(*board, centerX, centerZ);
-                transform.rotationRadians.y = yaw;
-                const auto result = session.apply(daemon::PlacePart{
-                    state.placeKind, hit->pad.board, transform});
-                if (result.applied && result.createdId) {
-                    state.notice = "Placed " + state.placeKind + " (" + *result.createdId + ").";
+                const std::string channel =
+                    state.placeKind == "entangled_pin" ? entangledChannel_ : "";
+                if (state.placeKind == "entangled_pin" &&
+                    !Session::validChannelName(channel)) {
+                    state.notice = "请先在工具栏选择或输入纠缠频道。";
                 } else {
-                    state.notice = "No room for that part at this position.";
+                    const sim::Transform transform =
+                        placementTransform(session, *board, hit->pad,
+                                           state.placeKind, placeRotation_);
+                    const auto result = session.apply(daemon::PlacePart{
+                        state.placeKind, hit->pad.board, transform, channel});
+                    if (result.applied && result.createdId) {
+                        state.notice = state.placeKind == "host_uart"
+                            ? "已放置主机串口桥；PTY 桥接须由守护进程单独授权。"
+                            : "已放置 " + partDisplayName(state.placeKind) + "。";
+                    } else {
+                        state.notice = "此位置无法放置该器件。";
+                    }
                 }
             }
         } else if (gesture_ == Gesture::Iron && activePad_) {
@@ -991,8 +1313,9 @@ InteractionFeedback WorkbenchInput::update(
                 const bool internal = hit->pad.board == activePad_->board;
                 const sim::Board* board = findBoard(state.layout, hit->pad.board);
                 const auto boardView = state.boards.find(hit->pad.board);
-                if (internal && board && !board->shellAsset.empty() &&
-                    boardView != state.boards.end() && !boardView->second.underside) {
+                if (internal && board && boardView != state.boards.end() &&
+                    !boardView->second.assembly.empty() &&
+                    !boardView->second.underside) {
                     state.notice = "Flip this cased board to its underside for internal wires.";
                 } else {
                     const auto existing = std::ranges::find_if(
@@ -1075,6 +1398,8 @@ InteractionFeedback WorkbenchInput::update(
         gesture_ = Gesture::None;
         activePad_.reset();
         draggedPot_.clear();
+        draggedEncoder_.clear();
+        encoderDragPixels_ = 0.0f;
         draggedBoard_.clear();
         state.start.reset();
         state.cursor.reset();
@@ -1104,6 +1429,10 @@ InteractionFeedback WorkbenchInput::update(
 
 void WorkbenchInput::setUiPointerCaptured(bool captured) noexcept {
     uiPointerCaptured_ = captured;
+}
+
+void WorkbenchInput::setUiKeyboardCaptured(bool captured) noexcept {
+    uiKeyboardCaptured_ = captured;
 }
 
 } // namespace bitling::workbench

@@ -50,6 +50,15 @@ target_link_libraries(bitlingctl PRIVATE bitling_daemon_client)
 target_compile_options(bitlingctl PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BUILD_TESTING)
+    add_executable(bitling_client_timeout_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/client_timeout.cpp")
+    target_link_libraries(bitling_client_timeout_tests PRIVATE
+        bitling_daemon_client Threads::Threads)
+    target_compile_options(bitling_client_timeout_tests PRIVATE
+        -Wall -Wextra -Wpedantic)
+    add_test(NAME daemon_client_timeout COMMAND bitling_client_timeout_tests)
+    set_tests_properties(daemon_client_timeout PROPERTIES TIMEOUT 15)
+
     add_executable(bitling_daemon_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/daemon.cpp")
     target_link_libraries(bitling_daemon_tests PRIVATE
         bitling_daemon_client Threads::Threads)
@@ -75,12 +84,13 @@ if(BUILD_TESTING)
         bitling_daemon_client Threads::Threads)
     target_compile_options(bitling_daemon_m3_tests PRIVATE
         -Wall -Wextra -Wpedantic)
-    add_dependencies(bitling_daemon_m3_tests bitlingd)
+    add_dependencies(bitling_daemon_m3_tests bitlingd bitlingctl)
     if(TARGET bitling_firmware_pingpong)
         add_dependencies(bitling_daemon_m3_tests bitling_firmware_pingpong)
         add_test(NAME daemon_m3
             COMMAND bitling_daemon_m3_tests
                 "$<TARGET_FILE:bitlingd>"
+                "$<TARGET_FILE:bitlingctl>"
                 "${PROJECT_BINARY_DIR}/firmware/pingpong.elf")
         set_tests_properties(daemon_m3 PROPERTIES TIMEOUT 60)
     endif()

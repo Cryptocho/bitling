@@ -3,8 +3,10 @@
 #include "layout_json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -148,6 +150,20 @@ LedSnapshot ledFromJson(const json& value) {
             parseComponentFault(value.at("fault"))};
 }
 
+json rgbLedToJson(const RgbLedSnapshot& led) {
+    return {{"id", led.id}, {"current_ma", led.current_ma},
+            {"brightness", led.brightness}, {"faulted", led.faulted},
+            {"common_cathode_voltage", led.common_cathode_voltage}};
+}
+
+RgbLedSnapshot rgbLedFromJson(const json& value) {
+    return {value.at("id").get<std::string>(),
+            value.at("current_ma").get<std::array<float, 3>>(),
+            value.at("brightness").get<std::array<float, 3>>(),
+            value.at("faulted").get<std::array<bool, 3>>(),
+            value.at("common_cathode_voltage").get<float>()};
+}
+
 json oledToJson(const OledSnapshot& display) {
     json bytes = json::array();
     for (const std::uint8_t byte : display.framebuffer) bytes.push_back(byte);
@@ -243,6 +259,18 @@ ChronoSnapshot chronoFromJson(const json& value) {
             value.at("unix_epoch_seconds").get<std::uint64_t>()};
 }
 
+json regulatorToJson(const RegulatorSnapshot& regulator) {
+    return {{"id", regulator.id},
+            {"five_volt", pinSnapshotToJson(regulator.five_volt)},
+            {"three_volt3", pinSnapshotToJson(regulator.three_volt3)}};
+}
+
+RegulatorSnapshot regulatorFromJson(const json& value) {
+    return {value.at("id").get<std::string>(),
+            pinSnapshotFromJson(value.at("five_volt")),
+            pinSnapshotFromJson(value.at("three_volt3"))};
+}
+
 json potentiometerToJson(const PotentiometerSnapshot& knob) {
     return {{"id", knob.id}, {"position", knob.position}, {"voltage", knob.voltage}};
 }
@@ -272,21 +300,51 @@ EntangledPinSnapshot entangledPinFromJson(const json& value) {
             value.at("voltage").get<float>()};
 }
 
+json etherSenseToJson(const EtherSenseSnapshot& sense) {
+    return {{"id", sense.id},
+            {"position_meters", {sense.position.x, sense.position.y, sense.position.z}},
+            {"power_mw", sense.power_mw}, {"rssi_dbm", sense.rssi_dbm},
+            {"voltage", sense.voltage}};
+}
+
+EtherSenseSnapshot etherSenseFromJson(const json& value) {
+    const json& position = value.at("position_meters");
+    if (!position.is_array() || position.size() != 3) {
+        throw std::invalid_argument("invalid EtherSense position");
+    }
+    return {value.at("id").get<std::string>(),
+            {position.at(0).get<double>(), position.at(1).get<double>(),
+             position.at(2).get<double>()},
+            value.at("power_mw").get<double>(),
+            value.at("rssi_dbm").get<double>(),
+            value.at("voltage").get<float>()};
+}
+
 json partFrameToJson(const PartFrame& part) {
     return {{"id", part.id}, {"kind", part.kind},
             {"led", part.led ? ledToJson(*part.led) : json(nullptr)},
+            {"rgb_led", part.rgbLed ? rgbLedToJson(*part.rgbLed) : json(nullptr)},
             {"display", part.display ? oledToJson(*part.display) : json(nullptr)},
             {"panel", part.panel ? panelToJson(*part.panel, part.panelPixelsChanged)
                                   : json(nullptr)},
             {"keyboard", part.keyboard ? keyboardToJson(*part.keyboard) : json(nullptr)},
             {"button", part.button ? buttonToJson(*part.button) : json(nullptr)},
             {"chrono", part.chrono ? chronoToJson(*part.chrono) : json(nullptr)},
+            {"normalized_value", part.normalizedValue
+                                     ? json(*part.normalizedValue)
+                                     : json(nullptr)},
             {"knob", part.knob ? potentiometerToJson(*part.knob) : json(nullptr)},
+            {"regulator", part.regulator
+                              ? regulatorToJson(*part.regulator)
+                              : json(nullptr)},
             {"echo_crystal", part.echoCrystal ? echoCrystalToJson(*part.echoCrystal)
                                                 : json(nullptr)},
             {"entangled_pin", part.entangledPin
                                   ? entangledPinToJson(*part.entangledPin)
-                                  : json(nullptr)}};
+                                  : json(nullptr)},
+            {"ether_sense", part.etherSense
+                                ? etherSenseToJson(*part.etherSense)
+                                : json(nullptr)}};
 }
 
 PartFrame partFrameFromJson(const json& value) {
@@ -299,6 +357,7 @@ PartFrame partFrameFromJson(const json& value) {
         if (!item.is_null()) destination = parser(item);
     };
     assign("led", result.led, ledFromJson);
+    assign("rgb_led", result.rgbLed, rgbLedFromJson);
     assign("display", result.display, oledFromJson);
     assign("panel", result.panel, panelFromJson);
     if (result.panel) {
@@ -309,9 +368,13 @@ PartFrame partFrameFromJson(const json& value) {
     assign("keyboard", result.keyboard, keyboardFromJson);
     assign("button", result.button, buttonFromJson);
     assign("chrono", result.chrono, chronoFromJson);
+    assign("normalized_value", result.normalizedValue,
+           [](const json& item) { return item.get<float>(); });
     assign("knob", result.knob, potentiometerFromJson);
+    assign("regulator", result.regulator, regulatorFromJson);
     assign("echo_crystal", result.echoCrystal, echoCrystalFromJson);
     assign("entangled_pin", result.entangledPin, entangledPinFromJson);
+    assign("ether_sense", result.etherSense, etherSenseFromJson);
     return result;
 }
 
@@ -361,7 +424,11 @@ Command commandFromType(const json& value) {
     if (type == "place") {
         return PlacePart{value.at("kind").get<std::string>(),
                          value.at("board").get<std::string>(),
-                         wire::deserializeTransform(value.at("transform"))};
+                         wire::deserializeTransform(value.at("transform")),
+                         value.value("channel_id", std::string{})};
+    }
+    if (type == "add_board") {
+        return AddBoard{wire::deserializeBoard(value.at("board"))};
     }
     if (type == "move_part") {
         return MovePart{value.at("id").get<std::string>(),
@@ -370,6 +437,10 @@ Command commandFromType(const json& value) {
     if (type == "move_board") {
         return MoveBoard{value.at("id").get<std::string>(),
                          wire::deserializeTransform(value.at("transform"))};
+    }
+    if (type == "board_shell") {
+        return SetBoardShell{value.at("board").get<std::string>(),
+                             value.at("shell_asset").get<std::string>()};
     }
     if (type == "remove_part") return RemovePart{value.at("id").get<std::string>()};
     if (type == "iron_pad") return SolderPad{wire::deserializePad(value.at("pad"))};
@@ -404,6 +475,10 @@ Command commandFromType(const json& value) {
         return SetPower{value.at("board").get<std::string>(),
                         value.at("powered").get<bool>()};
     }
+    if (type == "switch") {
+        return SetSwitch{value.at("id").get<std::string>(),
+                         value.at("enabled").get<bool>()};
+    }
     if (type == "button") {
         return SetButton{value.at("id").get<std::string>(),
                          value.at("pressed").get<bool>()};
@@ -417,6 +492,14 @@ Command commandFromType(const json& value) {
     if (type == "knob") {
         return SetKnob{value.at("id").get<std::string>(),
                        value.at("normalized_value").get<float>()};
+    }
+    if (type == "encoder_rotate") {
+        return RotateEncoder{value.at("id").get<std::string>(),
+                             value.at("steps").get<int>()};
+    }
+    if (type == "channel") {
+        return SetChannel{value.at("id").get<std::string>(),
+                          value.at("channel_id").get<std::string>()};
     }
     if (type == "pull") {
         const std::string requested = value.at("pull").get<std::string>();
@@ -461,6 +544,9 @@ Frame capture(bitling::Desk& desk, sim::Circuit& circuit,
         state.id = part.id;
         state.kind = part.kind;
         state.led = circuit.led(part.id);
+        if (part.kind == "led_rgb") {
+            state.rgbLed = desk.rgbLed(part.id);
+        }
         state.display = circuit.oled(part.id);
         if (part.kind == "terminal_display" || part.kind == "tft") {
             PanelSnapshot panel = desk.panel(part.id);
@@ -476,10 +562,16 @@ Frame capture(bitling::Desk& desk, sim::Circuit& circuit,
         state.button = circuit.button(part.id);
         state.chrono = circuit.chrono(part.id);
         state.knob = circuit.potentiometer(part.id);
+        if (part.kind == "toggle" || part.kind == "regulator" ||
+            part.kind == "encoder" || part.kind == "pot") {
+            state.normalizedValue = part.normalizedValue;
+        }
+        if (part.kind == "regulator") state.regulator = desk.regulator(part.id);
         state.echoCrystal = circuit.echoCrystal(part.id);
         if (part.kind == "entangled_pin") {
             state.entangledPin = desk.entangledPin(part.id);
         }
+        if (part.kind == "ether_sense") state.etherSense = desk.etherSense(part.id);
         frame.parts.push_back(std::move(state));
 
         if (circuit.audioPin(part.id)) {
@@ -513,6 +605,24 @@ Frame capture(bitling::Desk& desk, sim::Circuit& circuit,
         probe.net = circuit.inspectNet(*request.probe);
         frame.probe = std::move(probe);
     }
+    if (layoutChanged) {
+        for (const sim::Board& board : circuit.boards()) {
+            std::vector<std::string> shells;
+            for (const std::string_view shell :
+                 circuit.compatibleShells(board.id)) {
+                shells.emplace_back(shell);
+            }
+            frame.compatibleShells.emplace(board.id, std::move(shells));
+        }
+        std::set<std::string, std::less<>> namedChannels;
+        for (const sim::Part& part : circuit.parts()) {
+            if (part.kind == "entangled_pin" &&
+                sim::validChannelName(part.channelId)) {
+                namedChannels.insert(part.channelId);
+            }
+        }
+        frame.namedChannels.assign(namedChannels.begin(), namedChannels.end());
+    }
     return frame;
 }
 
@@ -521,8 +631,14 @@ ApplyResult apply(bitling::Desk& desk, sim::Circuit& circuit,
     return std::visit([&desk, &circuit](const auto& edit) -> ApplyResult {
         using T = std::decay_t<decltype(edit)>;
         if constexpr (std::is_same_v<T, PlacePart>) {
-            const auto id = circuit.place(edit.kind, edit.board, edit.transform);
+            const auto id = circuit.place(edit.kind, edit.board, edit.transform,
+                                          edit.channelId);
             return {id.has_value(), id.has_value(), id};
+        } else if constexpr (std::is_same_v<T, AddBoard>) {
+            const bool applied = circuit.addBoard(edit.board);
+            return {applied, applied,
+                    applied ? std::optional<std::string>{edit.board.id}
+                            : std::nullopt};
         } else if constexpr (std::is_same_v<T, MovePart>) {
             const auto part = std::find_if(
                 circuit.parts().begin(), circuit.parts().end(),
@@ -539,6 +655,9 @@ ApplyResult apply(bitling::Desk& desk, sim::Circuit& circuit,
             const bool changed = board->transform != edit.transform;
             const bool applied = circuit.setBoardTransform(edit.id, edit.transform);
             return {applied, applied && changed, std::nullopt};
+        } else if constexpr (std::is_same_v<T, SetBoardShell>) {
+            const bool applied = circuit.setBoardShell(edit.board, edit.shellAsset);
+            return {applied, applied, std::nullopt};
         } else if constexpr (std::is_same_v<T, RemovePart>) {
             const bool applied = circuit.removePart(edit.id);
             return {applied, applied, std::nullopt};
@@ -582,6 +701,18 @@ ApplyResult apply(bitling::Desk& desk, sim::Circuit& circuit,
             const bool applied = edit.pressed ? circuit.pressButton(edit.id)
                                               : circuit.releaseButton(edit.id);
             return {applied, false, std::nullopt};
+        } else if constexpr (std::is_same_v<T, SetSwitch>) {
+            const auto part = std::find_if(
+                circuit.parts().begin(), circuit.parts().end(),
+                [&edit](const sim::Part& item) {
+                    return item.id == edit.id &&
+                           (item.kind == "toggle" || item.kind == "regulator");
+                });
+            if (part == circuit.parts().end()) return {false, false, std::nullopt};
+            const float target = edit.enabled ? 1.0F : 0.0F;
+            const bool changed = part->normalizedValue != target;
+            const bool applied = circuit.setPartValue(edit.id, target);
+            return {applied, applied && changed, std::nullopt};
         } else if constexpr (std::is_same_v<T, SetKey>) {
             const bool knownKeyboard = std::any_of(
                 circuit.parts().begin(), circuit.parts().end(),
@@ -605,6 +736,32 @@ ApplyResult apply(bitling::Desk& desk, sim::Circuit& circuit,
             const bool changed = part->normalizedValue != edit.normalizedValue;
             const bool applied = circuit.setPartValue(edit.id, edit.normalizedValue);
             return {applied, applied && changed, std::nullopt};
+        } else if constexpr (std::is_same_v<T, RotateEncoder>) {
+            const auto part = std::find_if(
+                circuit.parts().begin(), circuit.parts().end(),
+                [&edit](const sim::Part& item) {
+                    return item.id == edit.id && item.kind == "encoder";
+                });
+            if (part == circuit.parts().end()) return {false, false, std::nullopt};
+            const float oldValue = part->normalizedValue;
+            const bool applied = circuit.rotateEncoder(edit.id, edit.steps);
+            const auto updated = std::find_if(
+                circuit.parts().begin(), circuit.parts().end(),
+                [&edit](const sim::Part& item) { return item.id == edit.id; });
+            const bool changed = updated != circuit.parts().end() &&
+                                 updated->normalizedValue != oldValue;
+            return {applied, applied && changed, std::nullopt};
+        } else if constexpr (std::is_same_v<T, SetChannel>) {
+            const auto part = std::find_if(
+                circuit.parts().begin(), circuit.parts().end(),
+                [&edit](const sim::Part& item) {
+                    return item.id == edit.id && item.kind == "entangled_pin";
+                });
+            if (part == circuit.parts().end()) return {false, false, std::nullopt};
+            const bool changed = part->channelId != edit.channelId;
+            const bool applied =
+                circuit.setEntangledChannel(edit.id, edit.channelId);
+            return {applied, applied && changed, std::nullopt};
         } else if constexpr (std::is_same_v<T, SetPull>) {
             const auto existing = std::find_if(
                 circuit.pulls().begin(), circuit.pulls().end(),
@@ -623,6 +780,10 @@ json frameToJson(const Frame& frame) {
     for (const auto& board : frame.boards) boards.push_back(boardSnapshotToJson(board));
     json parts = json::array();
     for (const auto& part : frame.parts) parts.push_back(partFrameToJson(part));
+    json compatibleShells = json::object();
+    for (const auto& [board, shells] : frame.compatibleShells) {
+        compatibleShells[board] = shells;
+    }
     json audioSources = json::array();
     for (const auto& source : frame.audioSources) {
         audioSources.push_back({{"id", source.id},
@@ -636,6 +797,8 @@ json frameToJson(const Frame& frame) {
     json result{{"quanta", frame.quanta}, {"sample_index", frame.sampleIndex},
                 {"layout_revision", frame.layoutRevision},
                 {"boards", std::move(boards)}, {"parts", std::move(parts)},
+                {"compatible_shells", std::move(compatibleShells)},
+                {"named_channels", frame.namedChannels},
                 {"audio_sources", std::move(audioSources)},
                 {"audio_blocks", std::move(audio)}};
     if (frame.layout) result["layout"] = layoutToJson(*frame.layout);
@@ -659,6 +822,16 @@ Frame frameFromJson(const json& value) {
     }
     for (const auto& part : value.at("parts")) {
         result.parts.push_back(partFrameFromJson(part));
+    }
+    if (value.contains("compatible_shells")) {
+        for (const auto& [board, shells] : value.at("compatible_shells").items()) {
+            result.compatibleShells.emplace(
+                board, shells.get<std::vector<std::string>>());
+        }
+    }
+    if (value.contains("named_channels")) {
+        result.namedChannels =
+            value.at("named_channels").get<std::vector<std::string>>();
     }
     if (value.contains("audio_sources")) {
         for (const auto& source : value.at("audio_sources")) {
@@ -693,13 +866,20 @@ json commandToJson(const Command& command) {
         using T = std::decay_t<decltype(edit)>;
         if constexpr (std::is_same_v<T, PlacePart>) {
             return {{"type", "place"}, {"kind", edit.kind}, {"board", edit.board},
-                    {"transform", wire::serializeTransform(edit.transform)}};
+                    {"transform", wire::serializeTransform(edit.transform)},
+                    {"channel_id", edit.channelId}};
+        } else if constexpr (std::is_same_v<T, AddBoard>) {
+            return {{"type", "add_board"},
+                    {"board", wire::serializeBoard(edit.board)}};
         } else if constexpr (std::is_same_v<T, MovePart>) {
             return {{"type", "move_part"}, {"id", edit.id},
                     {"transform", wire::serializeTransform(edit.transform)}};
         } else if constexpr (std::is_same_v<T, MoveBoard>) {
             return {{"type", "move_board"}, {"id", edit.id},
                     {"transform", wire::serializeTransform(edit.transform)}};
+        } else if constexpr (std::is_same_v<T, SetBoardShell>) {
+            return {{"type", "board_shell"}, {"board", edit.board},
+                    {"shell_asset", edit.shellAsset}};
         } else if constexpr (std::is_same_v<T, RemovePart>) {
             return {{"type", "remove_part"}, {"id", edit.id}};
         } else if constexpr (std::is_same_v<T, SolderPad>) {
@@ -726,6 +906,9 @@ json commandToJson(const Command& command) {
                     {"b", wire::serializePinRef(edit.b)}, {"kind", connectionKindName(edit.kind)}};
         } else if constexpr (std::is_same_v<T, SetPower>) {
             return {{"type", "power"}, {"board", edit.board}, {"powered", edit.powered}};
+        } else if constexpr (std::is_same_v<T, SetSwitch>) {
+            return {{"type", "switch"}, {"id", edit.id},
+                    {"enabled", edit.enabled}};
         } else if constexpr (std::is_same_v<T, SetButton>) {
             return {{"type", "button"}, {"id", edit.id}, {"pressed", edit.pressed}};
         } else if constexpr (std::is_same_v<T, SetKey>) {
@@ -734,6 +917,12 @@ json commandToJson(const Command& command) {
         } else if constexpr (std::is_same_v<T, SetKnob>) {
             return {{"type", "knob"}, {"id", edit.id},
                     {"normalized_value", edit.normalizedValue}};
+        } else if constexpr (std::is_same_v<T, RotateEncoder>) {
+            return {{"type", "encoder_rotate"}, {"id", edit.id},
+                    {"steps", edit.steps}};
+        } else if constexpr (std::is_same_v<T, SetChannel>) {
+            return {{"type", "channel"}, {"id", edit.id},
+                    {"channel_id", edit.channelId}};
         } else if constexpr (std::is_same_v<T, SetPull>) {
             std::string pull = edit.pull == Pull::Up ? "up" :
                                edit.pull == Pull::Down ? "down" : "none";

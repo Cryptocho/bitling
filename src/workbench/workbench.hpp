@@ -39,6 +39,9 @@ struct BoardView final {
     CaseMode caseMode = CaseMode::On;
     bool underside = false;
     bool powered = true;
+    // The assembly retains its internal cable routing and display style even
+    // when its outer shell has been physically detached.
+    std::string assembly{};
 };
 
 struct ViewState final {
@@ -92,6 +95,15 @@ inline void syncViewState(const daemon::Frame& frame, ViewState& state) {
             auto& view = next[board.id];
             const auto old = std::ranges::find(state.layout.boards, board.id, &sim::Board::id);
             if (old != state.layout.boards.end()) view = state.boards.at(board.id);
+            view.assembly = board.shellAsset;
+            if (const auto options = frame.compatibleShells.find(board.id);
+                view.assembly.empty() && options != frame.compatibleShells.end()) {
+                const auto& shells = options->second;
+                const auto type = std::ranges::find_if_not(shells, &std::string::empty);
+                if (type != shells.end()) view.assembly = *type;
+            }
+            if (old != state.layout.boards.end() && old->shellAsset != board.shellAsset)
+                view.caseMode = CaseMode::On;
             if (old == state.layout.boards.end() || old->transform != board.transform) {
                 view.pose = worldPose(board.transform);
                 // Derive the side from the committed board normal. This also

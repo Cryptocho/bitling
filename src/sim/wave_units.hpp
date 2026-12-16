@@ -4,9 +4,11 @@
 
 #include <bitling_wave.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <vector>
 
 namespace bitling {
 
@@ -27,19 +29,46 @@ public:
 
     bool read(std::uint32_t addr, std::uint32_t& value) override;
     bool write(std::uint32_t addr, std::uint32_t value) override;
+    void reset() noexcept;
+    // Desk supplies the absolute first sample of each quantum before executing
+    // guest instructions, then uses writeAt() to timestamp PWM MMIO changes.
+    void beginQuantum(std::uint64_t firstSample);
+    bool writeAt(std::uint32_t addr, std::uint32_t value,
+                 std::uint64_t sampleIndex);
 
     // PWM phase is derived from the absolute 96 kHz sample index, so output
     // edges are stable at any simulation block boundary.
     bool pwmOutput(unsigned channel, std::uint64_t sampleIndex) const noexcept;
+    bool pwmOutputEnabled(unsigned channel,
+                          std::uint64_t sampleIndex) const noexcept;
 
 private:
+    struct PwmEvent {
+        std::uint64_t sample = 0;
+        unsigned channel = 0;
+        std::uint32_t period = 0;
+        std::uint32_t duty = 0;
+        std::uint32_t control = 0;
+    };
+
+    struct PwmState {
+        std::uint32_t period = 0;
+        std::uint32_t duty = 0;
+        std::uint32_t control = 0;
+    };
+
+    PwmState pwmStateAt(unsigned channel,
+                        std::uint64_t sampleIndex) const noexcept;
+    bool writePwm(std::uint32_t addr, std::uint32_t value,
+                  unsigned& channel);
     bool runDma(std::uint32_t control);
 
     Chip chip_;
     WaveDmaAccess dmaAccess_;
-    std::uint32_t pwmPeriod_[2]{};
-    std::uint32_t pwmDuty_[2]{};
-    std::uint32_t pwmControl_[2]{};
+    std::array<PwmState, 2> pwmState_{};
+    std::array<PwmState, 2> pwmQuantumStart_{};
+    std::uint64_t pwmQuantumFirstSample_ = 0;
+    std::vector<PwmEvent> pwmEvents_;
     std::uint32_t dmaSource_ = 0;
     std::uint32_t dmaDestination_ = 0;
     std::uint32_t dmaLength_ = 0;

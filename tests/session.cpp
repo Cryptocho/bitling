@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -78,6 +80,36 @@ Frame normalizeFrameForParity(Frame frame) {
     return frame;
 }
 
+std::string firstJsonDifference(const nlohmann::json& left,
+                                const nlohmann::json& right,
+                                const std::string& path = "$") {
+    if (left.type() != right.type()) return path;
+    if (left.is_object()) {
+        for (const auto& [key, value] : left.items()) {
+            const std::string child = path + "." + key;
+            if (!right.contains(key)) return child + " (missing on right)";
+            const std::string difference =
+                firstJsonDifference(value, right.at(key), child);
+            if (!difference.empty()) return difference;
+        }
+        for (const auto& [key, value] : right.items()) {
+            (void)value;
+            if (!left.contains(key)) return path + "." + key + " (missing on left)";
+        }
+        return {};
+    }
+    if (left.is_array()) {
+        if (left.size() != right.size()) return path + ".size";
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            const std::string difference = firstJsonDifference(
+                left.at(i), right.at(i), path + "[" + std::to_string(i) + "]");
+            if (!difference.empty()) return difference;
+        }
+        return {};
+    }
+    return left == right ? std::string{} : path;
+}
+
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
@@ -96,6 +128,44 @@ bool hasSignal(const std::vector<bitling::daemon::AudioBlock>& blocks) {
                                                      block.voltages.end());
         return *high - *low > 0.1F;
     });
+}
+
+struct PlacementAnchor final {
+    bitling::sim::Transform transform;
+    float x = 0.0F;
+    float z = 0.0F;
+};
+
+std::optional<PlacementAnchor> fitFootprint(
+    const bitling::sim::Board& board,
+    const std::vector<bitling::sim::PartLeadOffset>& leads) {
+    for (int zHalf = 0; zHalf <= 2 * (board.gridHeight - 1); ++zHalf) {
+        const float z = static_cast<float>(zHalf) * 0.5F;
+        for (int xHalf = 0; xHalf <= 2 * (board.gridWidth - 1); ++xHalf) {
+            const float x = static_cast<float>(xHalf) * 0.5F;
+            const bool fits = std::all_of(
+                leads.begin(), leads.end(),
+                [board, x, z](const bitling::sim::PartLeadOffset& lead) {
+                    const float padX = x + lead.xHoles;
+                    const float padZ = z + lead.zHoles;
+                    const int ix = static_cast<int>(std::lround(padX));
+                    const int iz = static_cast<int>(std::lround(padZ));
+                    return std::abs(padX - ix) < 1.0e-4F &&
+                           std::abs(padZ - iz) < 1.0e-4F && ix >= 0 &&
+                           ix < board.gridWidth && iz >= 0 &&
+                           iz < board.gridHeight;
+                });
+            if (fits) {
+                PlacementAnchor result;
+                result.x = x;
+                result.z = z;
+                result.transform.positionMeters =
+                    bitling::sim::gridToBoardMeters(board, x, z);
+                return result;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 void checkHostUartLayoutRoundTrip() {
@@ -203,6 +273,7 @@ void checkM3PinAndChipSerialization() {
     bitling::sim::Board soc;
     soc.id = "motherboard";
     soc.chip = bitling::Chip::SOC1;
+    soc.ramBytes = 4U * 1024U * 1024U;
     layout.boards.push_back(soc);
 
     const auto addPin = [&layout](bitling::Pin pin) {
@@ -212,7 +283,7 @@ void checkM3PinAndChipSerialization() {
          value <= static_cast<unsigned>(bitling::Pin::Gpio47); ++value) {
         addPin(static_cast<bitling::Pin>(value));
     }
-    constexpr std::array<bitling::Pin, 26> m3Pins{
+    constexpr std::array<bitling::Pin, 55> m3Pins{
         bitling::Pin::Uart1Tx, bitling::Pin::Uart1Rx,
         bitling::Pin::Column0, bitling::Pin::Column1, bitling::Pin::Column2,
         bitling::Pin::Column3, bitling::Pin::Column4, bitling::Pin::Column5,
@@ -222,13 +293,51 @@ void checkM3PinAndChipSerialization() {
         bitling::Pin::Present, bitling::Pin::Contact2, bitling::Pin::Contact3,
         bitling::Pin::Contact4, bitling::Pin::Contact5, bitling::Pin::I2c0Scl,
         bitling::Pin::I2c0Sda, bitling::Pin::Scl, bitling::Pin::Sda,
+        bitling::Pin::Spi1Sck, bitling::Pin::Spi1Mosi, bitling::Pin::Spi1Cs,
+        bitling::Pin::D1, bitling::Pin::D2, bitling::Pin::D3, bitling::Pin::Dc,
+        bitling::Pin::Contact0, bitling::Pin::Contact1, bitling::Pin::Contact6,
+        bitling::Pin::Contact7, bitling::Pin::Contact8, bitling::Pin::Contact9,
+        bitling::Pin::Contact10, bitling::Pin::Contact11,
+        bitling::Pin::Contact12, bitling::Pin::Contact13,
+        bitling::Pin::Contact14, bitling::Pin::Contact15,
+        bitling::Pin::Plus, bitling::Pin::Minus, bitling::Pin::K,
+        bitling::Pin::Common, bitling::Pin::V5, bitling::Pin::Y,
+        bitling::Pin::R, bitling::Pin::G,
+        bitling::Pin::Mosi, bitling::Pin::Spi0Mosi,
     };
     for (const auto pin : m3Pins) addPin(pin);
+    bitling::sim::Part capacitor;
+    capacitor.id = "cap-test";
+    capacitor.kind = "capacitor";
+    capacitor.board = "motherboard";
+    capacitor.capacitanceFarads = 4.7e-6;
+    layout.parts.push_back(capacitor);
 
     const auto encoded = bitling::daemon::layoutToJson(layout);
-    require(bitling::daemon::layoutToJson(
-                bitling::daemon::layoutFromJson(encoded)) == encoded,
+    const auto pinTokenExists = [&encoded](std::string_view token) {
+        return std::any_of(encoded.at("pulls").begin(),
+                           encoded.at("pulls").end(),
+                           [token](const auto& pull) {
+                               return pull.at("pin").at("pin") == token;
+                           });
+    };
+    require(pinTokenExists("MOSI") && pinTokenExists("SPI0_MOSI") &&
+                pinTokenExists("SPI1_MOSI"),
+            "legacy MOSI and distinct SPI bus pin tokens remain stable");
+    const auto restoredLayout = bitling::daemon::layoutFromJson(encoded);
+    require(bitling::daemon::layoutToJson(restoredLayout) == encoded &&
+                restoredLayout.boards.front().ramBytes == 4U * 1024U * 1024U &&
+                std::abs(restoredLayout.parts.front().capacitanceFarads -
+                         4.7e-6) < 1e-12,
             "all M3 GPIO/UART/keypad/SOC pins round-trip through Layout JSON");
+    auto legacy = encoded;
+    legacy["boards"][0].erase("ram_bytes");
+    legacy["parts"][0].erase("capacitance_farads");
+    const auto legacyLayout = bitling::daemon::layoutFromJson(legacy);
+    require(legacyLayout.boards.front().ramBytes == 0 &&
+                std::abs(legacyLayout.parts.front().capacitanceFarads -
+                         1.0e-6) < 1e-12,
+            "older layouts keep default SOC1 RAM and capacitor value");
 
     Frame frame;
     bitling::BoardSnapshot board;
@@ -240,6 +349,503 @@ void checkM3PinAndChipSerialization() {
     require(decoded.boards.size() == 1 &&
                 decoded.boards.front().chip == bitling::Chip::SOC1,
             "SOC1 chip identity survives a remote Frame");
+}
+
+void checkEmptyBoardAndPhysicalSizeRoundTrip() {
+    bitling::sim::Layout empty;
+    const auto emptyJson = bitling::daemon::layoutToJson(empty);
+    require(bitling::daemon::layoutFromJson(emptyJson).boards.empty(),
+            "empty Layout board list round-trips");
+    EmbeddedConfig emptyConfig;
+    emptyConfig.presets.clear();
+    Session emptySession = Session::embedded(std::move(emptyConfig));
+    const Frame emptyFrame = emptySession.poll();
+    require(emptyFrame.layout && emptyFrame.layout->boards.empty() &&
+                emptyFrame.boards.empty() && emptyFrame.parts.empty(),
+            "embedded Session captures an empty Desk/Circuit without a dummy board");
+
+    bitling::sim::Layout layout;
+    bitling::sim::Board board;
+    board.id = "motherboard";
+    board.chip = bitling::Chip::SOC1;
+    board.substrateAsset = "perfboard_36x24";
+    board.shellAsset = "";
+    board.gridWidth = 36;
+    board.gridHeight = 24;
+    board.shellTransform.positionMeters = {0.001F, 0.002F, 0.003F};
+    board.ramBytes = 0;
+    layout.boards.push_back(board);
+    const auto serialized = bitling::daemon::layoutToJson(layout);
+    const auto decoded = bitling::daemon::layoutFromJson(serialized);
+    require(decoded.boards.size() == 1 && decoded.parts.empty() &&
+                decoded.boards.front().gridWidth == 36 &&
+                decoded.boards.front().gridHeight == 24 &&
+                decoded.boards.front().ramBytes == 0 &&
+                decoded.boards.front().substrateAsset == "perfboard_36x24" &&
+                decoded.boards.front().shellAsset.empty() &&
+                decoded.boards.front().shellTransform.positionMeters ==
+                    board.shellTransform.positionMeters,
+            "empty physical board size and persistent shell transform round-trip");
+
+    bitling::Desk desk;
+    bitling::sim::Circuit circuit(desk);
+    circuit.restore(decoded);
+    bitling::daemon::CaptureRequest request;
+    request.layoutRevision = 1;
+    const Frame frame = bitling::daemon::capture(desk, circuit, request);
+    require(frame.boards.size() == 1 && frame.layout &&
+                frame.layout->parts.empty() &&
+                frame.layout->boards.front().gridWidth == 36,
+            "an empty restored board remains visible in captured Frames");
+}
+
+void checkControlFrameAndTypedCommandRoundTrips() {
+    Frame frame;
+    frame.compatibleShells.emplace(
+        "motherboard",
+        std::vector<std::string>{"", "motherboard_tray"});
+    frame.namedChannels = {"音频 左", "储物频道"};
+
+    bitling::daemon::PartFrame rgb;
+    rgb.id = "status-rgb";
+    rgb.kind = "led_rgb";
+    rgb.rgbLed = bitling::RgbLedSnapshot{
+        "status-rgb", {1.0F, 2.0F, 3.0F}, {0.1F, 0.2F, 0.3F},
+        {false, true, false}, 1.8F};
+    frame.parts.push_back(rgb);
+
+    bitling::daemon::PartFrame regulator;
+    regulator.id = "power-reg";
+    regulator.kind = "regulator";
+    regulator.normalizedValue = 0.0F;
+    regulator.regulator = bitling::RegulatorSnapshot{
+        "power-reg",
+        bitling::PinSnapshot{0.0F, true, std::nullopt},
+        bitling::PinSnapshot{3.3F, false, std::nullopt}};
+    frame.parts.push_back(regulator);
+
+    bitling::daemon::PartFrame ether;
+    ether.id = "sense-rf";
+    ether.kind = "ether_sense";
+    ether.etherSense = bitling::EtherSenseSnapshot{
+        "sense-rf", {0.01, 0.02, 0.03}, 2.5, -42.0, 1.2F};
+    frame.parts.push_back(ether);
+
+    bitling::daemon::PartFrame control;
+    control.id = "encoder-1";
+    control.kind = "encoder";
+    control.normalizedValue = 0.25F;
+    frame.parts.push_back(control);
+
+    const Frame decoded = bitling::daemon::frameFromJson(
+        bitling::daemon::frameToJson(frame));
+    require(decoded.compatibleShells == frame.compatibleShells &&
+                decoded.namedChannels == frame.namedChannels,
+            "shell picker options and UTF-8 channel IDs round-trip in Frames");
+    require(decoded.parts.at(0).rgbLed &&
+                decoded.parts.at(0).rgbLed->current_ma ==
+                    std::array<float, 3>{1.0F, 2.0F, 3.0F} &&
+                decoded.parts.at(0).rgbLed->faulted[1],
+            "RGB LED channel currents and per-channel faults round-trip");
+    require(decoded.parts.at(1).normalizedValue == 0.0F &&
+                decoded.parts.at(1).regulator &&
+                decoded.parts.at(1).regulator->five_volt.floating &&
+                !decoded.parts.at(1).regulator->three_volt3.floating,
+            "normalized regulator enable and resolved HiZ rails round-trip");
+    require(decoded.parts.at(2).etherSense &&
+                std::abs(decoded.parts.at(2).etherSense->position.z - 0.03) < 1e-9 &&
+                std::abs(decoded.parts.at(2).etherSense->rssi_dbm + 42.0) < 1e-9,
+            "EtherSense position and RF state round-trip");
+    require(decoded.parts.at(3).normalizedValue == 0.25F,
+            "encoder normalized control position round-trips");
+
+    const auto commandRoundTrips = [](const bitling::daemon::Command& command) {
+        const auto encoded = bitling::daemon::commandToJson(command);
+        return bitling::daemon::commandToJson(
+                   bitling::daemon::commandFromJson(encoded)) == encoded;
+    };
+    bitling::sim::Board emptyBoard;
+    emptyBoard.id = "empty-board";
+    emptyBoard.gridWidth = 36;
+    emptyBoard.gridHeight = 24;
+    emptyBoard.substrateAsset = "perfboard_36x24";
+    const std::vector<bitling::daemon::Command> commands{
+        bitling::daemon::AddBoard{emptyBoard},
+        bitling::daemon::PlacePart{"entangled_pin", "empty-board", {},
+                                   "音频 左"},
+        bitling::daemon::SetBoardShell{"empty-board", ""},
+        bitling::daemon::SetSwitch{"toggle-1", true},
+        bitling::daemon::RotateEncoder{"encoder-1", -3},
+        bitling::daemon::SetChannel{"entangled_pin-1", "音频 左"},
+    };
+    require(std::all_of(commands.begin(), commands.end(), commandRoundTrips),
+            "typed empty-board, shell, control and UTF-8 channel commands round-trip");
+
+    const auto catalog = Session::supportedPartCatalog();
+    require(catalog.size() >= 30 &&
+                std::any_of(catalog.begin(), catalog.end(), [](const auto& item) {
+                    return item.kind == "led_rgb" && !item.groupId.empty();
+                }),
+            "Session exposes the shared immutable part catalog without IPC");
+    constexpr std::array<std::string_view, 3> mcuKinds = {
+        "BL-M0", "BL-DSP1", "BL-SOC1"};
+    for (const std::string_view kind : mcuKinds) {
+        const auto item = std::find_if(
+            catalog.begin(), catalog.end(),
+            [kind](const auto& candidate) { return candidate.kind == kind; });
+        require(item != catalog.end() && item->groupId == "mcu" &&
+                    !Session::partLeadOffsets(kind).empty(),
+                "Session catalog exposes each real MCU package and lead footprint");
+    }
+    const auto rgbLeads = Session::partLeadOffsets("led_rgb");
+    const auto audioTapLeads = Session::partLeadOffsets("host_audio_out");
+    require(rgbLeads.size() == 4 && audioTapLeads.size() == 1 &&
+                audioTapLeads.front().pin == bitling::Pin::A &&
+                audioTapLeads.front().terminalName == "IN" &&
+                Session::validChannelName("音频 左") &&
+                !Session::validChannelName("  ") &&
+                !Session::validChannelName("bad\nchannel") &&
+                !Session::validChannelName(std::string(1, '\xff')),
+            "Session exposes real lead offsets and the shared UTF-8 channel validator");
+}
+
+void checkPhysicalControlCommandsAndFrames() {
+    bitling::Desk desk;
+    bitling::sim::Circuit circuit(desk);
+    bitling::sim::Board board;
+    board.id = "kit-board";
+    board.chip = bitling::Chip::M0;
+    board.substrateAsset = "perfboard_36x24";
+    board.gridWidth = 36;
+    board.gridHeight = 24;
+    const auto boardAdded = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::AddBoard{board});
+    require(boardAdded.applied && boardAdded.layoutChanged &&
+                boardAdded.createdId == "kit-board",
+            "typed AddBoard creates an empty physical board in the shared Circuit");
+
+    const auto place = [&](std::string kind, float x, float z,
+                           std::string channel = {}) {
+        const auto boardIt = std::find_if(
+            circuit.boards().begin(), circuit.boards().end(),
+            [](const auto& item) { return item.id == "kit-board"; });
+        bitling::sim::Transform transform;
+        transform.positionMeters =
+            bitling::sim::gridToBoardMeters(*boardIt, x, z);
+        return bitling::daemon::apply(
+            desk, circuit,
+            bitling::daemon::PlacePart{std::move(kind), "kit-board",
+                                       transform, std::move(channel)});
+    };
+    const auto missingChannel = place("entangled_pin", 4, 4);
+    require(!missingChannel.applied && circuit.parts().empty(),
+            "invalid empty channel placement leaves no Desk part behind");
+    const auto channelPlaced = place("entangled_pin", 4, 4, "音频 左");
+    require(channelPlaced.applied && channelPlaced.createdId,
+            "UTF-8 named entangled channel places atomically");
+    const auto togglePlaced = place("toggle", 10, 4);
+    const auto regulatorPlaced = place("regulator", 16, 4);
+    const auto encoderPlaced = place("encoder", 22, 4);
+    const auto rgbPlaced = place("led_rgb", 28.5F, 4);
+    const auto sensePlaced = place("ether_sense", 4, 12);
+    const auto audioTapPlaced = place("host_audio_out", 10, 12);
+    require(togglePlaced.applied && regulatorPlaced.applied &&
+                encoderPlaced.applied && rgbPlaced.applied &&
+                sensePlaced.applied && audioTapPlaced.applied,
+            "physical kit parts install through their real Desk device paths");
+
+    const auto toggleOn = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::SetSwitch{*togglePlaced.createdId, true});
+    const auto toggleOff = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::SetSwitch{*togglePlaced.createdId, false});
+    const auto sameToggleOff = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::SetSwitch{*togglePlaced.createdId, false});
+    const auto regulatorOn = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::SetSwitch{*regulatorPlaced.createdId, true});
+    desk.step(1);
+    bitling::daemon::CaptureRequest onRequest;
+    onRequest.quanta = 1;
+    onRequest.layoutRevision = 8;
+    const Frame regulatorOnFrame =
+        bitling::daemon::capture(desk, circuit, onRequest);
+    const auto* poweredRegulator = findPart(
+        regulatorOnFrame, [&](const auto& part) {
+            return part.id == *regulatorPlaced.createdId;
+        });
+    require(poweredRegulator && poweredRegulator->regulator &&
+                !poweredRegulator->regulator->five_volt.floating &&
+                !poweredRegulator->regulator->three_volt3.floating &&
+                std::abs(poweredRegulator->regulator->five_volt.voltage - 5.0F) <
+                    0.001F &&
+                std::abs(poweredRegulator->regulator->three_volt3.voltage - 3.3F) <
+                    0.001F,
+            "enabled regulator drives its resolved 5V and 3V3 rails");
+    const auto regulatorOff = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::SetSwitch{*regulatorPlaced.createdId, false});
+    const auto encoderBefore = std::find_if(
+        circuit.parts().begin(), circuit.parts().end(),
+        [&](const auto& part) { return part.id == *encoderPlaced.createdId; });
+    const float expectedEncoderPosition =
+        std::fmod(encoderBefore->normalizedValue + 0.05F, 1.0F);
+    const auto rotated = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::RotateEncoder{*encoderPlaced.createdId, 1});
+    require(toggleOn.applied && toggleOn.layoutChanged &&
+                toggleOff.applied && toggleOff.layoutChanged &&
+                sameToggleOff.applied && !sameToggleOff.layoutChanged &&
+                regulatorOn.applied && regulatorOn.layoutChanged &&
+                regulatorOff.applied && regulatorOff.layoutChanged &&
+                rotated.applied && rotated.layoutChanged,
+            "switch state and relative encoder step update persisted normalized values");
+    desk.step(1);
+
+    const auto rechannelled = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::SetChannel{*channelPlaced.createdId,
+                                                   "采样 总线"});
+    require(rechannelled.applied && rechannelled.layoutChanged,
+            "SetChannel edits the real entangled Desk device and Layout value");
+
+    bitling::daemon::CaptureRequest request;
+    request.quanta = 2;
+    request.layoutRevision = 9;
+    const Frame frame = bitling::daemon::capture(desk, circuit, request);
+    const auto* toggle = findPart(
+        frame, [&](const auto& part) { return part.id == *togglePlaced.createdId; });
+    const auto* regulator = findPart(
+        frame, [&](const auto& part) { return part.id == *regulatorPlaced.createdId; });
+    const auto* encoder = findPart(
+        frame, [&](const auto& part) { return part.id == *encoderPlaced.createdId; });
+    const auto* rgb = findPart(
+        frame, [&](const auto& part) { return part.id == *rgbPlaced.createdId; });
+    const auto* sense = findPart(
+        frame, [&](const auto& part) { return part.id == *sensePlaced.createdId; });
+    require(toggle && toggle->normalizedValue == 0.0F &&
+                regulator && regulator->normalizedValue == 0.0F &&
+                regulator->regulator && regulator->regulator->five_volt.floating &&
+                regulator->regulator->three_volt3.floating,
+            "Frame reports toggle/regulator controls and true open-circuit HiZ rails");
+    require(encoder && encoder->normalizedValue &&
+                std::abs(*encoder->normalizedValue - expectedEncoderPosition) < 0.001F,
+            "Frame reports the 20-detent normalized encoder phase");
+    require(rgb && rgb->rgbLed &&
+                rgb->rgbLed->current_ma == std::array<float, 3>{} &&
+                sense && sense->etherSense,
+            "Frame reports actual RGB LED and EtherSense snapshots");
+    require(frame.namedChannels == std::vector<std::string>{"采样 总线"} &&
+                std::any_of(frame.audioSources.begin(), frame.audioSources.end(),
+                            [&](const auto& source) {
+                                return source.id == *audioTapPlaced.createdId;
+                            }),
+            "Frame reports the current UTF-8 channel and host audio tap source ID");
+}
+
+void checkShellSelectionPreservesWiring() {
+    bitling::Desk desk;
+    bitling::sim::Circuit circuit(desk);
+    circuit.installPreset(bitling::sim::Preset::LivingDesk);
+    const auto initial = circuit.layout();
+    const auto board = std::find_if(
+        initial.boards.begin(), initial.boards.end(),
+        [](const auto& item) { return item.id == "motherboard"; });
+    require(board != initial.boards.end() && !board->shellAsset.empty(),
+            "LivingDesk has its compatible physical motherboard shell selected");
+    const auto connections = initial.connections;
+
+    bitling::daemon::CaptureRequest request;
+    request.layoutRevision = 1;
+    const Frame frame = bitling::daemon::capture(desk, circuit, request);
+    const auto choices = frame.compatibleShells.find("motherboard");
+    require(choices != frame.compatibleShells.end() &&
+                std::find(choices->second.begin(), choices->second.end(), "") !=
+                    choices->second.end() &&
+                std::find(choices->second.begin(), choices->second.end(),
+                          board->shellAsset) != choices->second.end(),
+            "Frame exposes only physically compatible shell choices and no-shell");
+
+    const auto removed = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::SetBoardShell{"motherboard", ""});
+    const auto afterRemoval = circuit.layout();
+    const auto unmountedBoard = std::find_if(
+        afterRemoval.boards.begin(), afterRemoval.boards.end(),
+        [](const auto& item) { return item.id == "motherboard"; });
+    const auto savedUnmounted =
+        bitling::daemon::layoutFromJson(
+            bitling::daemon::layoutToJson(afterRemoval));
+    const auto savedUnmountedBoard = std::find_if(
+        savedUnmounted.boards.begin(), savedUnmounted.boards.end(),
+        [](const auto& item) { return item.id == "motherboard"; });
+    require(removed.applied && removed.layoutChanged &&
+                unmountedBoard != afterRemoval.boards.end() &&
+                unmountedBoard->shellAsset.empty() &&
+                savedUnmountedBoard != savedUnmounted.boards.end() &&
+                savedUnmountedBoard->shellAsset.empty() &&
+                afterRemoval.connections == connections,
+            "unmounting a shell is persistent but preserves all electrical wiring");
+    const auto sameEmpty = bitling::daemon::apply(
+        desk, circuit, bitling::daemon::SetBoardShell{"motherboard", ""});
+    const auto invalid = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::SetBoardShell{"motherboard", "not_a_compatible_shell"});
+    require(!sameEmpty.applied && !sameEmpty.layoutChanged &&
+                !invalid.applied && !invalid.layoutChanged,
+            "shell no-op and incompatible choices do not alter Layout revision");
+
+    const auto restored = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::SetBoardShell{"motherboard", board->shellAsset});
+    require(restored.applied && restored.layoutChanged &&
+                circuit.layout().connections == connections,
+            "mounting a compatible shell restores only the visual Board selection");
+}
+
+void checkDynamicMcuPackagePlacement() {
+    struct Package final {
+        std::string kind;
+        std::string boardId;
+        bitling::Chip chip;
+        bitling::sim::Board board;
+        std::vector<bitling::sim::PartLeadOffset> leads;
+        PlacementAnchor anchor;
+        std::string partId;
+    };
+    std::array<Package, 3> packages{{
+        {"BL-M0", "package-m0", bitling::Chip::M0, {}, {}, {}, {}},
+        {"BL-DSP1", "package-dsp1", bitling::Chip::DSP1, {}, {}, {}, {}},
+        {"BL-SOC1", "package-soc1", bitling::Chip::SOC1, {}, {}, {}, {}},
+    }};
+
+    bitling::Desk desk;
+    bitling::sim::Circuit circuit(desk);
+    for (auto& package : packages) {
+        package.board.id = package.boardId;
+        package.board.chip = package.chip;
+        package.board.substrateAsset = "perfboard_36x24";
+        package.board.gridWidth = 36;
+        package.board.gridHeight = 24;
+        require(bitling::daemon::apply(
+                    desk, circuit, bitling::daemon::AddBoard{package.board})
+                    .applied,
+                "empty custom MCU board installs before its package");
+        package.leads = Session::partLeadOffsets(package.kind);
+        const auto anchor = fitFootprint(package.board, package.leads);
+        require(!package.leads.empty() && anchor.has_value(),
+                "MCU package lead footprint fits a real 36x24 grid");
+        package.anchor = *anchor;
+        const auto placed = bitling::daemon::apply(
+            desk, circuit,
+            bitling::daemon::PlacePart{package.kind, package.boardId,
+                                       package.anchor.transform, {}});
+        require(placed.applied && placed.createdId &&
+                    circuit.padsForPart(*placed.createdId).size() ==
+                        package.leads.size(),
+                "typed MCU package placement binds every physical lead");
+        package.partId = *placed.createdId;
+    }
+    require(circuit.boards().size() == 3 && circuit.parts().size() == 3,
+            "MCU packages reuse the existing three Board CPUs");
+
+    const auto catalog = Session::supportedPartCatalog();
+    for (const auto& package : packages) {
+        const auto item = std::find_if(
+            catalog.begin(), catalog.end(),
+            [&](const auto& value) { return value.kind == package.kind; });
+        require(item != catalog.end() && item->groupId == "mcu",
+                "MCU package appears in the shared grouped picker catalog");
+    }
+
+    const auto duplicate = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::PlacePart{"BL-M0", "package-m0",
+                                   packages[0].anchor.transform, {}});
+    require(!duplicate.applied && circuit.parts().size() == packages.size(),
+            "a Board accepts at most one MCU package");
+
+    bitling::sim::Board mismatchBoard;
+    mismatchBoard.id = "package-wrong-chip";
+    mismatchBoard.chip = bitling::Chip::M0;
+    mismatchBoard.substrateAsset = "perfboard_36x24";
+    mismatchBoard.gridWidth = 36;
+    mismatchBoard.gridHeight = 24;
+    require(circuit.addBoard(mismatchBoard),
+            "board for chip mismatch regression is empty");
+    const auto dspOffsets = Session::partLeadOffsets("BL-DSP1");
+    const auto wrongAnchor = fitFootprint(mismatchBoard, dspOffsets);
+    require(wrongAnchor.has_value(), "DSP1 package footprint fits custom board");
+    const auto wrongChip = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::PlacePart{"BL-DSP1", mismatchBoard.id,
+                                   wrongAnchor->transform, {}});
+    require(!wrongChip.applied,
+            "MCU package kind must match the existing Board CPU chip");
+    bitling::sim::Transform outside;
+    outside.positionMeters = {1.0F, 0.0F, 1.0F};
+    const auto offBoard = bitling::daemon::apply(
+        desk, circuit,
+        bitling::daemon::PlacePart{"resistor", mismatchBoard.id, outside, {}});
+    require(!offBoard.applied && circuit.parts().size() == packages.size(),
+            "physical lead placement outside Board holes is rejected atomically");
+
+    const auto m0Board = packages.front().board;
+    const auto resistorLeads = Session::partLeadOffsets("resistor");
+    bool testedOccupiedPad = false;
+    const auto padFits = [&m0Board](float x, float z) {
+        const int ix = static_cast<int>(std::lround(x));
+        const int iz = static_cast<int>(std::lround(z));
+        return std::abs(x - ix) < 1.0e-4F &&
+               std::abs(z - iz) < 1.0e-4F && ix >= 0 &&
+               ix < m0Board.gridWidth && iz >= 0 &&
+               iz < m0Board.gridHeight;
+    };
+    for (const auto& packageLead : packages.front().leads) {
+        for (const auto& resistorLead : resistorLeads) {
+            const float anchorX = packages.front().anchor.x +
+                                  packageLead.xHoles - resistorLead.xHoles;
+            const float anchorZ = packages.front().anchor.z +
+                                  packageLead.zHoles - resistorLead.zHoles;
+            const bool allLeadsFit = std::all_of(
+                resistorLeads.begin(), resistorLeads.end(),
+                [&](const auto& lead) {
+                    return padFits(anchorX + lead.xHoles,
+                                   anchorZ + lead.zHoles);
+                });
+            if (!allLeadsFit) continue;
+            bitling::sim::Transform transform;
+            transform.positionMeters =
+                bitling::sim::gridToBoardMeters(m0Board, anchorX, anchorZ);
+            const auto overlap = bitling::daemon::apply(
+                desk, circuit,
+                bitling::daemon::PlacePart{"resistor", m0Board.id, transform, {}});
+            require(!overlap.applied && circuit.parts().size() == packages.size(),
+                    "an occupied MCU package pad rejects a second physical lead");
+            testedOccupiedPad = true;
+            break;
+        }
+        if (testedOccupiedPad) break;
+    }
+    require(testedOccupiedPad,
+            "test finds a valid on-board resistor footprint overlapping an MCU pad");
+
+    bitling::daemon::CaptureRequest request;
+    request.layoutRevision = 1;
+    const Frame frame = bitling::daemon::capture(desk, circuit, request);
+    require(frame.boards.size() == 4 &&
+                std::all_of(packages.begin(), packages.end(),
+                            [&](const Package& package) {
+                                const auto board = std::find_if(
+                                    frame.boards.begin(), frame.boards.end(),
+                                    [&](const auto& state) {
+                                        return state.id == package.boardId;
+                                    });
+                                const auto part = findPart(
+                                    frame, [&](const auto& value) {
+                                        return value.id == package.partId;
+                                    });
+                                return board != frame.boards.end() &&
+                                       board->chip == package.chip && part &&
+                                       part->kind == package.kind;
+                            }),
+            "Frame reflects each dynamic package while Board snapshots retain one CPU");
 }
 
 void checkPanelCaptureDelta() {
@@ -400,9 +1006,15 @@ void checkSocketSessionParity(const std::filesystem::path& scopeFirmware,
 
     const auto sameFrame = [](const Frame& a, const Frame& b,
                               const std::string& context) {
-        require(bitling::daemon::frameToJson(normalizeFrameForParity(a)) ==
-                    bitling::daemon::frameToJson(normalizeFrameForParity(b)),
-                context);
+        const auto left =
+            bitling::daemon::frameToJson(normalizeFrameForParity(a));
+        const auto right =
+            bitling::daemon::frameToJson(normalizeFrameForParity(b));
+        if (left != right) {
+            throw std::runtime_error(
+                context + " (first JSON difference: " +
+                firstJsonDifference(left, right) + ")");
+        }
     };
     const Frame localInitial = local.poll();
     const Frame remoteInitial = remote.poll();
@@ -442,7 +1054,101 @@ void checkSocketSessionParity(const std::filesystem::path& scopeFirmware,
                 localKnob.layoutChanged && remoteKnob.layoutChanged,
             "embedded and socket paths apply the same persistent knob edit");
 
-    const TimeInput time{0, epoch};
+    bitling::sim::Board packageBoard;
+    packageBoard.id = "mcu-empty";
+    packageBoard.chip = bitling::Chip::M0;
+    packageBoard.substrateAsset = "perfboard_36x24";
+    packageBoard.gridWidth = 36;
+    packageBoard.gridHeight = 24;
+    const bitling::daemon::AddBoard addPackageBoard{packageBoard};
+    const auto localBoard = local.apply(addPackageBoard);
+    const auto remoteBoard = remote.apply(addPackageBoard);
+    require(localBoard.applied && remoteBoard.applied &&
+                localBoard.createdId == remoteBoard.createdId,
+            "embedded and socket Sessions add the same empty MCU Board");
+    const auto packageLeadOffsets = Session::partLeadOffsets("BL-M0");
+    const auto packageAnchor = fitFootprint(packageBoard, packageLeadOffsets);
+    require(packageAnchor.has_value(), "M0 footprint fits the empty custom board");
+    const bitling::daemon::PlacePart package{"BL-M0", packageBoard.id,
+                                              packageAnchor->transform, {}};
+    const auto localPackage = local.apply(package);
+    const auto remotePackage = remote.apply(package);
+    require(localPackage.applied && remotePackage.applied &&
+                localPackage.createdId == remotePackage.createdId,
+            "embedded and socket Sessions place the same chip-matched MCU package");
+    const Frame localPackageFrame = local.poll();
+    const Frame remotePackageFrame = remote.poll();
+    sameFrame(localPackageFrame, remotePackageFrame,
+              "dynamic MCU package and one-CPU Board Frames match across transports");
+
+    const auto boardOrigin = [&](float x, float z) {
+        return bitling::sim::gridToBoardMeters(packageBoard, x, z);
+    };
+    const auto placeControl = [&](std::string kind, float x, float z,
+                                  std::string channel = {}) {
+        bitling::sim::Transform transform;
+        transform.positionMeters = boardOrigin(x, z);
+        const bitling::daemon::PlacePart command{
+            std::move(kind), packageBoard.id, transform, std::move(channel)};
+        const auto localResult = local.apply(command);
+        const auto remoteResult = remote.apply(command);
+        require(localResult.applied && remoteResult.applied &&
+                    localResult.createdId == remoteResult.createdId,
+                "embedded and socket sessions place matching physical controls");
+        return *localResult.createdId;
+    };
+    const std::string toggleId = placeControl("toggle", 12, 8);
+    const std::string regulatorId = placeControl("regulator", 18, 8);
+    const std::string encoderId = placeControl("encoder", 24, 8);
+    const std::string channelId =
+        placeControl("entangled_pin", 30, 8, "音频 左");
+    const auto localSwitch = local.apply(
+        bitling::daemon::SetSwitch{toggleId, true});
+    const auto remoteSwitch = remote.apply(
+        bitling::daemon::SetSwitch{toggleId, true});
+    const auto localRegulator = local.apply(
+        bitling::daemon::SetSwitch{regulatorId, true});
+    const auto remoteRegulator = remote.apply(
+        bitling::daemon::SetSwitch{regulatorId, true});
+    const auto localEncoder = local.apply(
+        bitling::daemon::RotateEncoder{encoderId, 1});
+    const auto remoteEncoder = remote.apply(
+        bitling::daemon::RotateEncoder{encoderId, 1});
+    const auto localChannel = local.apply(
+        bitling::daemon::SetChannel{channelId, "采样 总线"});
+    const auto remoteChannel = remote.apply(
+        bitling::daemon::SetChannel{channelId, "采样 总线"});
+    require(localSwitch.layoutChanged && remoteSwitch.layoutChanged &&
+                localRegulator.layoutChanged && remoteRegulator.layoutChanged &&
+                localEncoder.layoutChanged && remoteEncoder.layoutChanged &&
+                localChannel.layoutChanged && remoteChannel.layoutChanged,
+            "socket and embedded toggle/regulator/encoder/channel edits are persistent");
+    const Frame localControls = local.poll();
+    const Frame remoteControls = remote.poll();
+    sameFrame(localControls, remoteControls,
+              "socket and embedded new physical control snapshots match");
+    require(localControls.namedChannels ==
+                std::vector<std::string>{"采样 总线"} &&
+                findPart(localControls, [&](const auto& part) {
+                    return part.id == toggleId && part.normalizedValue == 1.0F;
+                }) &&
+                findPart(localControls, [&](const auto& part) {
+                    return part.id == regulatorId && part.regulator.has_value();
+                }),
+            "new channel, switch value, and regulator outputs reach Session Frames");
+
+    const Frame localBeforeStep = local.poll();
+    const Frame remoteBeforeStep = remote.poll();
+    sameFrame(localBeforeStep, remoteBeforeStep,
+              "embedded and socket guest inputs agree before the next step");
+    const auto remoteClock = findPart(
+        remoteBeforeStep, [](const auto& part) {
+            return part.id == "chrono-pet" && part.chrono.has_value();
+        });
+    require(remoteClock && remoteClock->chrono,
+            "socket Frame exposes the daemon's actual frozen guest clock");
+    const TimeInput time{remoteClock->chrono->elapsed_seconds,
+                         remoteClock->chrono->unix_epoch_seconds};
     local.advance(75, time);
     workspace.step(75);
     const Frame localStepped = local.poll();
@@ -731,6 +1437,11 @@ int main(int argc, char** argv) try {
     require(argc == 5, "expected uart.elf scope.elf synth.elf pet.elf");
     checkHostUartLayoutRoundTrip();
     checkM3PinAndChipSerialization();
+    checkEmptyBoardAndPhysicalSizeRoundTrip();
+    checkControlFrameAndTypedCommandRoundTrips();
+    checkPhysicalControlCommandsAndFrames();
+    checkShellSelectionPreservesWiring();
+    checkDynamicMcuPackagePlacement();
     checkPanelCaptureDelta();
     checkLivingDeskRestoreEdit();
     checkSocketSessionParity(argv[2], argv[3], argv[4]);

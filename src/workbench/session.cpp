@@ -58,6 +58,8 @@ struct Session::Impl final {
     std::optional<std::uint64_t> lastFrameRevision;
     std::uint64_t audioCursor = 0;
     std::map<std::string, PanelSnapshot, std::less<>> panels;
+    std::map<std::string, std::vector<std::string>, std::less<>> compatibleShells;
+    std::vector<std::string> namedChannels;
 };
 
 Session::Session(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -94,6 +96,18 @@ Session Session::socket(std::filesystem::path socketPath) {
     return Session(std::move(state));
 }
 
+std::span<const sim::PartCatalogItem> Session::supportedPartCatalog() noexcept {
+    return sim::Circuit::supportedPartCatalog();
+}
+
+std::vector<sim::PartLeadOffset> Session::partLeadOffsets(std::string_view kind) {
+    return sim::Circuit::partLeadOffsets(kind);
+}
+
+bool Session::validChannelName(std::string_view channelId) noexcept {
+    return sim::validChannelName(channelId);
+}
+
 Session::Session(Session&&) noexcept = default;
 Session& Session::operator=(Session&&) noexcept = default;
 Session::~Session() = default;
@@ -119,6 +133,13 @@ daemon::Frame Session::poll(std::optional<sim::Pad> probe) {
                                                impl_->local->circuit, request);
         impl_->lastFrameRevision = frame.layoutRevision;
         impl_->audioCursor = frame.sampleIndex;
+        if (frame.layout) {
+            impl_->compatibleShells = frame.compatibleShells;
+            impl_->namedChannels = frame.namedChannels;
+        } else {
+            frame.compatibleShells = impl_->compatibleShells;
+            frame.namedChannels = impl_->namedChannels;
+        }
         return frame;
     }
 
@@ -136,7 +157,14 @@ daemon::Frame Session::poll(std::optional<sim::Pad> probe) {
         const json response = impl_->client->request(
             makeRequest(impl_->requestId++, "workbench.frame", std::move(params)));
         daemon::Frame frame = daemon::frameFromJson(response);
-        if (frame.layout) impl_->panels.clear();
+        if (frame.layout) {
+            impl_->panels.clear();
+            impl_->compatibleShells = frame.compatibleShells;
+            impl_->namedChannels = frame.namedChannels;
+        } else {
+            frame.compatibleShells = impl_->compatibleShells;
+            frame.namedChannels = impl_->namedChannels;
+        }
         std::vector<std::string> activePanels;
         for (auto& part : frame.parts) {
             if (!part.panel) continue;
@@ -170,6 +198,8 @@ daemon::Frame Session::poll(std::optional<sim::Pad> probe) {
         impl_->audioCursor = 0;
         impl_->layoutRevision = 0;
         impl_->panels.clear();
+        impl_->compatibleShells.clear();
+        impl_->namedChannels.clear();
         throw;
     }
 }
@@ -179,7 +209,11 @@ daemon::ApplyResult Session::apply(const daemon::Command& command) {
     if (impl_->local) {
         daemon::ApplyResult result = daemon::apply(impl_->local->desk,
                                                    impl_->local->circuit, command);
-        if (result.layoutChanged) ++impl_->layoutRevision;
+        if (result.layoutChanged) {
+            ++impl_->layoutRevision;
+            impl_->compatibleShells.clear();
+            impl_->namedChannels.clear();
+        }
         impl_->connected = true;
         return result;
     }
@@ -202,7 +236,11 @@ daemon::ApplyResult Session::apply(const daemon::Command& command) {
             }
             impl_->layoutRevision = revision;
         }
-        if (result.layoutChanged) impl_->panels.clear();
+        if (result.layoutChanged) {
+            impl_->panels.clear();
+            impl_->compatibleShells.clear();
+            impl_->namedChannels.clear();
+        }
         impl_->connected = true;
         return result;
     } catch (...) {
@@ -211,6 +249,8 @@ daemon::ApplyResult Session::apply(const daemon::Command& command) {
         impl_->audioCursor = 0;
         impl_->layoutRevision = 0;
         impl_->panels.clear();
+        impl_->compatibleShells.clear();
+        impl_->namedChannels.clear();
         throw;
     }
 }

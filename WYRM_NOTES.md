@@ -2,6 +2,8 @@
 
 目标依赖：`../wyrm`，提交 `6a9f86329434607f677e90f3b32de793ebd4aad3`（2026-12-16）。本文件只记录实际核验到的集成摩擦或缺陷；API 能力缺口不等同于 Wyrm 缺陷，未复现的性能/画面问题标为待测，不作结论。每项保留证据、触发方式、影响、当前绕行方式与建议改动。
 
+覆盖 `SPEC.md` §6 的四类验证：动态纹理/像素采样、实时空间化 PCM 音频、高密度部件/动态线缆、宏观相机/近裁剪/阴影；这些是验证范围，不代表每类都已确认存在缺陷。
+
 ## 已核验的集成摩擦
 
 ### 图像纹理更新与像素采样
@@ -12,10 +14,16 @@
 - **建议：** 增加纹理像素更新 API、nearest/linear 过滤及 clamp-to-edge/repeat 寻址配置；实现时明确 mip 更新语义。对 packed RGB565BE 这类输入，再按实际客户端需求考虑直接像素格式支持。
 
 ### SceneObject 无逐实例 emissive 强度控制
-- **证据 / 触发：** `MaterialDesc` 可设置固定 `emissive` / `emissiveStrength`，但 `SceneObject` 只有 mesh/material/transform/name/joints，Renderer 没有原位材质参数更新 API。M3 `entangled_pin` 的两处发光材质需依实时电压调亮度，遇到此限制；`src/workbench/scene.cpp:382-395` 通过关断时换 `off` 材质，并按电压添加 PointLight 维持双色发光。
+- **证据 / 触发：** `MaterialDesc` 可设置固定 `emissive` / `emissiveStrength`，但 `SceneObject` 只有 mesh/material/transform/name/joints，Renderer 没有原位材质参数更新 API。M3 `entangled_pin` 的两处发光材质需依实时电压调亮度；新 RGB LED 也需按实际电流亮度/通道渐亮，均遇到此限制。
 - **影响：** 无法直接以一个实例级系数调制模型各自材质的 emissive；用 PointLight 近似物理材质自发光，灯光颜色/扩散效果与材质发光不同。
-- **绕行：** 当前 M3 路径关断时替换材质，通电时保留两种原材质并按实际电压驱动 PointLight；该近似来自 View 报告，尚未量化视觉差异。
+- **绕行：** `entangled_pin` 关断时换 `off` 材质、通电时保留原双色材质并按实际电压驱动 PointLight（`src/workbench/scene.cpp:382-395`）。RGB LED 用 `illuminate()` 把 radiance 四舍五入到 1/255、每只 LED 只缓存前次颜色，变化后创建只读材质并配套 PointLight；阈值以内不重建（`scene.cpp:332-348`）。主动调光仍会换材质。
 - **建议：** 若更多模型需要该控制，再评估给 `SceneObject` 加可选 emissive 强度乘数；无需因此新增通用材质读回 API。
+
+### DebugDraw3D 线条不能指定屏幕像素宽度
+- **证据 / 触发：** `DebugLine3D` 仅含 `from/to/color/depth`，`DebugDraw3D::addLine` 无宽度参数（`include/wyrm/render3d.hpp:124-145`）；`src/render3d/lines.cpp` 每线提交两个端点，`shaders/render3d/scene.slang` 直接投影端点，没有屏幕空间扩展。M3 36×24 棋盘选中焊孔提示在全景几乎不可见，近焦仍为发丝线（`build/view/kit/preview-comparison.jpg`）。
+- **影响 / 状态：** 小焊盘上的选中/落点提示难以辨认；属可视 API 易用性限制，不是验证错误。
+- **绕行 / 状态：** View 已在应用侧以每个 GLB 脚位锚点画双同心圈，多脚支持分别标记，越界落点用橙色提示；`build/view/kit/pin-rings.png` 对比原单线、双圈、越界状态，`preview-comparison.jpg` 为最终预览。20×14 与 36×24 板末列旋转 LED 双脚坐标校验通过；这是客户端几何绕行，不是 Wyrm 线宽支持。
+- **建议：** 若其他工具也需要，再考虑可控屏幕像素线宽或像素尺寸 ring/polyline API。
 
 ### 动态几何与重复小部件
 - **证据 / 触发：** `render3d.hpp` 只公开 `Renderer::createMesh(const MeshData&)`，无更新/实例化接口；`src/render3d/resources.cpp` 为每次 `createMesh` 新建顶点与索引 GPU buffer，`src/render3d/renderer.cpp` 的 `drawItems` 对每个 draw item 发出一次 `cmdDrawIndexed`。移动导线需要替换网格；大量焊点、针脚等重复物件会形成多个 draw item。
@@ -23,9 +31,10 @@
 - **最新 M1 实测（固定 m0_loom，开发中快照）：** View 使用 M0 `dce3f05` 与 Desk+两个真实 ELF 跑 450 quanta 后的第 9 帧；3 wires、79 铜迹、90 焊点。1920×1080、双缓冲、validation 关闭，每模式静态测 32 帧。On：281 对象、4.82 ms/帧；XRay：281 对象、4.83 ms/帧；Off：272 对象、4.82 ms/帧；新增一段真实 solder 后翻板：282 对象、4.62–5.77 ms/帧。该快照替代先前随布线变化的数据；不含 UI/模拟。View 报告 `build/view/loom-test6.log` 的 1600×900 Test 6 显示逐位匹配 374/374，像素区计数 OLED 3888、LED 1511、半透明 165094；未见 Vulkan validation 错误（仅已有同步验证 warning）。
 - **M2 四板实测：** View 使用 Wyrm Debug、clang++ `-O2`、M2 `sim/Frame` 取 `build/realtime4` 基线并应用 Layout 最新实际姿态；1080p offscreen、2 帧在途、无 UI。每种静态模式预热后测 24 帧、末尾一次 `pixels()`：On 466 对象/4.93 ms，XRay 466/5.16，Off 435/4.67，devices 466/5.03，solder-synth 460/5.41，solder-pet 464/5.17，solder-m0 473/5.19。双 OLED 活动测试 48 帧、40 次内容变化、每帧 25 quantum：`View.update=0.594 ms`，`render+update=2.877 ms`；加上旧模拟基线总均值 28.50 ms（不代表目标运行帧率）。日志在 `build/view/m2/{perf,activity,test6}.log`。
 - **M2 Test 6：** `build/view/m2/test6.log` 报 `oled-dsp1: bits=374/374`、`oled-pet: bits=799/799`，后续状态为 `794/794`；1600×900 读回 `trace=2130 LED=651 translucent=76147`。无新 Wyrm 问题或验证错误，只有已记录的同步验证弃用 warning。
-- **M3 六板密集场景：** `build/view/m3/dense-default.log` / `dense-review.jpg`；Wyrm Debug 预编库、clang++ `-O2`、1920×1080 offscreen、2 帧在途、validation 关闭。六板/6 ELF 的 Frame 基于每 25 quantum 采样并回放 48 帧，包含每帧变化的两根线；预热后末尾一次 `pixels()`。661 对象普通场景：`View.update=1.175 ms`、`renderInclUpdate=4.923 ms`，面板内容变更合计 71 次（scope/pet/radio/terminal = 2/15/47/7）；1311 次 `Circuit::solderPad` 后为 1972 对象、`1.535/12.345 ms`，面板变更 66 次。模拟与快照准备另计（103.43/186.138 ms 排除），首轮无独立 GPU 计时。
+- **M3 六板密集场景：** `build/view/m3/dense-default.log` / `dense-review.jpg`；Wyrm Debug 预编库、clang++ `-O2`、1920×1080 offscreen、2 帧在途、validation 关闭。六板/6 ELF 的 Frame 基于每 25 quantum 采样并回放 48 帧，包含每帧变化的两根线；预热后末尾一次 `pixels()`。661 对象普通场景：`View.update=1.175 ms`、`renderInclUpdate=4.923 ms`，面板内容变更合计 71 次（scope/pet/radio/terminal = 2/15/47/7）；1311 次 `Circuit::solderPad` 后为 1972 对象、`1.535/12.345 ms`，面板变更 66 次。模拟与快照准备另计（103.43/186.138 ms 排除），首轮无独立 GPU 计时。后续移除 scope/terminal 共用 UART 时重叠套筒；该日志对象数略高于最新场景，尚无修正后的测量。
 - **M3 Radeon 重测：** 同流程仅指定 `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json`；RX 6500 XT / RADV Navi24 / Mesa 26.2.7，日志 `build/view/m3/dense.log`。屏幕变化次数与前测相同；661 对象 `View.update/renderInclUpdate=1.306/5.157 ms`，1972 对象 `1.768/12.703 ms`；模拟及快照准备分别排除 105.596/194.953 ms。每组末尾一次 `pixels()` 同步读回，无 GPU timestamp；平均 elapsed 虽低于 16.67 ms，但不含模拟/UI且不是稳态整机帧率验收，不能据此声称应用达到 60 FPS。未报告新 Wyrm 缺陷。
-- **M3 六 ELF 全路径 Release offscreen：** View 用 GCC 16 `-O3 -DNDEBUG` + Wyrm Release、Ryzen 5 5500（12 threads）/RADV RX 6500 XT，1920×1080、2 帧在途、IBL+24 warmup 后跑 180 帧；实际路径含 Session/6 ELF/25 quantum、F1 HELP 与调节输入、Soundscape 离线混音到空设备、Scene、隐藏 ImGui Overlay、中文 Toolbar 绘制+flush，末尾 `pixels()`。`quiet1/quiet2.log` 总时长（含末尾读回）1.756/1.809 s，吞吐 102.5/99.5 帧/s；interval+drain P95 11.60/12.45 ms、超过 16.67 ms 分别 1/180、2/180；process CPU 平均占用 `cores=2.216/2.189`（12 线程）。无窗口 present、sleep 或音频硬件，属 offscreen 吞吐而非应用窗口 FPS；模拟每帧25 quantum与末尾读回均在测量流程中。并发 LLVMpipe 的 `try1.log` 为 55.6 帧/s，`step25` 平均 16.18 ms；quiet 两次为 8.40/8.65 ms，属并发资源压力，不作 Wyrm 回归结论。数据见 `build/view/hz/{quiet1,quiet2,try1}.log`。
+- **M3 六 ELF 全路径 Release offscreen（早期轻交互基线）：** View 用 GCC 16 `-O3 -DNDEBUG` + Wyrm Release、Ryzen 5 5500（12 threads）/RADV RX 6500 XT、1920×1080、2 帧在途、IBL+24 warmup 跑 180 帧；`quiet1/quiet2.log` 为 661 对象，含 Session/6 ELF/25 quantum、F1 HELP、Soundscape 离线混音、Scene、隐藏 ImGui Overlay、中文 Toolbar 绘制+flush，吞吐 102.5/99.5 帧/s，process CPU `cores=2.216/2.189`。这是较轻交互的旧快照，完整交互冻结快照见下；无 WSI present、sleep 或音频硬件，offscreen 吞吐不等于窗口 FPS。并发 LLVMpipe 的独立 `try1.log` 为 55.6 帧/s、`step25` 平均 16.18 ms，属并发资源压力而非 Wyrm 回归结论。
+- **M3 最终冻结六 ELF Release 全路径 offscreen：** `build/view/hz/{final1,final2}.log`，GCC 16 `-O3 -DNDEBUG` + Wyrm Release、Ryzen 5 5500（12 threads）/RADV RX 6500 XT / Mesa 26.2.7，1920×1080、2 帧在途、6 ELF、651 对象、24 预热后各 180 帧 × 25 quantum。实际交互包括 F1 HELP、直通监听切换两次、调谐/音高旋钮、拖 scope 27 帧并提交、宠物 PLAY 16 帧；三路各 288,000 voltage samples，均无丢样且样本有变化，每轮混音 144,000 stereo frames 到内存。总时长（含末尾 `pixels()` 完成读回 33.100/29.537 ms）2297.885/2265.018 ms，offscreen 吞吐 78.333/79.470 帧/s；process CPU 4593/4556 ms，即 `cores=1.999/2.012`。按 `final-summary.log`，CSV frame 0–178 的 179 个连续 begin-to-begin 间隔 P95/P99 为 15.126/16.311 与 14.773/15.925 ms，超过 16.667 ms 为 0/179、1/179。CSV frame 179 是最后一次 start 到 `pixels()` 完成的读回时间；`final*.log` 的 180 项 `interval+drain` 分布包含该末端读回，不能当连续帧间隔。每帧 25 quantum 均值为 10.838/10.695 ms。冻结版比早期 quiet 基线含更多交互及活动音频，吞吐差异不能归因于 Wyrm 回退。无交换链、休眠或硬件音频，数据不是窗口 FPS/真实播放测量。独立 180 帧同步验证 `final-sync.log` 无 validation errors，仅有已记录的同步验证弃用 warning；三份末帧 PNG SHA-256 一致（`final-summary.log`）。
 - **绕行：** 重复静态形状共享 `MeshHandle`、只改变 `SceneObject::transform` 已在 `src/workbench/scene.cpp:194,220-228` 实现；三根可弯导线仍在端点变化时重建网格（`scene.cpp:230-235`）。上述测量是隔离样例，非稳定帧时间保证。
 - **建议：** 保留该样例作为后续对照；仅当可重复测得瓶颈后再考虑实例绘制或可变网格更新 API。
 
@@ -90,8 +99,38 @@
 - **绕行：** M1 交互控件使用右上角 Clay 面板的 `hovered("bench-controls")` 捕获；ImGui Inspector 仍是信息窗，未接入输入捕获。该事实替代先前“固定左上区域”的记录。
 - **建议：** 提供 UI 输入捕获状态；若使用者需手动划分区域，再提供可查询窗口范围，避免每个客户端重复实现固定 hit box。
 
+### ui::Context 没有浮动 popover / 外部关闭 / 全局捕获接口
+- **证据 / 触发：** `include/wyrm/ui.hpp` 的 `PanelStyle` 只有基于布局的尺寸、padding、方向等；`Context` 提供 `finish()` 后的 `hovered/clicked/bounds`，没有浮动锚点或 popup/dismiss API。`src/ui/ui.cpp:744-764` 仅当释放时仍命中同一个已捕获元素才置 `clicked`。Toolbar 做分组选项栏时需要处理按下、拖到场景再松开及点击外部；若只按当前 `hovered` 判断，按在选项栏后到场景松开可能泄漏为 Place。
+- **影响 / 状态：** UI 需自行维护 tray 状态、布局位置及跨帧指针捕获；这是 API 便利性不足，未证实 Wyrm 丢失事件。
+- **绕行：** `src/workbench/toolbar.cpp` 以 grow 的 scene 占位和底部可选栏定位 picker；手动保留按下状态直到松开、外部按下只收起。`build/toolbar/choices.cpp` 的隔离断言覆盖选择、取消、拖出和键盘焦点并已通过（Toolbar 报告）。
+- **建议：** 若多个客户端都需要，再考虑带锚点/外部关闭的 popover 组件或全局 pointer-capture 状态；当前 Toolbar workaround 无需 Wyrm 改动。
+
+### ui::Context 没有可编辑文本框 / 键盘焦点组件
+- **证据 / 触发：** `include/wyrm/ui.hpp` 的 `Context` 只提供 panel/text/button/image，没有单行输入、文本焦点、Enter/Esc 提交或键盘捕获 API。键入文本本身可从 `InputState::textInput()` 读取；`src/platform/window.cpp:289,332` 注册并转发 GLFW 字符事件。Toolbar 的新频道名输入因此需处理 UTF-8 缓存、退格、焦点与提交，并隔离工作台快捷键。
+- **影响 / 状态：** 调用方必须自行实现文本编辑状态与快捷键捕获；这是 UI 便利性不足，未观察到 Wyrm 丢失字符事件。
+- **绕行：** Toolbar 已手写 `channelName_` 编辑：读 `textInput`、按 UTF-8 codepoint 退格、Enter 提交、Esc 取消，并返回 `keyboardCaptured`（`src/workbench/toolbar.cpp:184-197,223-232,502`）。`build/toolbar/channel.cpp` 隔离断言通过 blank-workspace 新建、UTF-8、退格、提交/取消及捕获标志；当前主程序已在 `main.cpp:655` 将该标志交给 `WorkbenchInput::setUiKeyboardCaptured`，其 `handleKeys` 对被捕获的快捷键提前返回。没有验证系统 IME。
+- **建议：** 若该输入成为稳定 UI 需求，再考虑增加单行文本编辑控件和明确的键盘焦点/捕获状态，而不在 Wyrm 底层修改字符事件。
+
+### Window 没有剪贴板或 IME 预编辑接口
+- **证据 / 触发：** `Window::pollEvents` 只把已提交 UTF-8 字符送入 `InputState::textInput()`；`include/wyrm/platform/window.hpp` 未暴露剪贴板/IME 组合态或候选窗口定位，`nativeHandle()` 为 private。Wyrm Desktop 对 GLFW 的链接为 private（`cmake/Desktop.cmake:27-28`）。为给 Toolbar 的 `Ctrl+V` 提供 `ReadClipboard`，`src/workbench/main.cpp:8-10,525` 直接包含 GLFW 并调用 `glfwGetClipboardString(nullptr)`；Workbench target 本身没有声明 GLFW。
+- **影响 / 状态：** 已提交 UTF-8 可输入；剪贴板访问迫使客户端绕过 Wyrm platform API、依赖内部 GLFW。IME 预编辑和候选窗口定位仍不支持；未观察到已提交字符丢失。
+- **绕行 / 验证：** 当前 main 已把 GLFW clipboard callback 传入 Toolbar；独立 Xvfb `:132` GLFW+Wyrm 客户端实际 Ctrl+V 后 Enter 得到 `nb2测试 通道`（`build/toolbar/channel-final.log`、`paste-x.png`），但该测试使用独立 GLFW 窗口，不是主程序 WSI 端到端测试。IME 预编辑和候选定位未测。
+- **建议：** 若产品需要真实 Ctrl+V/IME 体验，再为 `Window` 提供平台级剪贴板与组合文本 API，避免要求消费者访问私有 GLFW 窗口句柄/链接依赖。
+
+### InputState 聚合按键边沿，不保留同一 poll 内的事件顺序
+- **证据 / 触发：** `src/core/input_state.cpp:15-29,80-88` 将一整个 step 的 `keysDown/keysPressed/keysReleased` 聚合为 bitset，没有事件序列。快速 Ctrl+V 在一次 poll 内可表现为 `keyPressed(V)=1, keyDown(Ctrl)=0, keyReleased(Ctrl)=1`（`build/toolbar/channel-fast.log`）。
+- **影响 / 状态：** 单靠修饰键当前 down 状态识别快捷键会漏掉这种快速 chord；观察到的是时序信息缺失，不是 Wyrm 丢失按键事件。
+- **绕行：** Toolbar 判断 Ctrl 为 left/right Ctrl 的 `keyDown` 或 `keyReleased`，再要求 `V` pressed 且 `textInput()` 为空后调用剪贴板回调（`src/workbench/toolbar.cpp:188-195`）。同 poll 合成测试在 `build/toolbar/channel.cpp` 通过。
+- **建议：** 若其他客户端也需要精确 chord 顺序，再考虑输入事件序列或可查询 modifier 快照；当前 workaround 足够。
+
+### Window focus loss 重置 InputState 但不发 release edge
+- **证据 / 触发：** `Window::Impl::focusCallback` 在失焦时清空 pending keys/buttons 并设置 `resetInputPending`（`src/platform/window.cpp:244-259`）；下一次 `Window::pollEvents` 调 `InputState::reset()`（308-314），而 `InputState::reset()` 直接清零 current/pending（`src/core/input_state.cpp:140-142`），不产生 `keyReleased`/`mouseReleased` 或 focus-lost 信号。切换窗口焦点时若终端按键/面板按钮正被按住，消费者只监听 release edge 可能无法释放 guest 状态。
+- **影响 / 状态：** 应用需记录自身 held keys/buttons，并识别“曾按住、现在全 up、没有 release edge”的 reset；若 socket 已断开，释放命令只能 best-effort。属于生命周期/输入 API 不便，目前未报告 Wyrm 内部事件丢失。
+- **绕行 / 验证：** Workbench 在静默 all-up 且有 held key/button/gesture 时发送 `SetKey/SetButton(false)` 并取消拖动（`src/workbench/interaction.cpp:870-887`）；正常 shutdown 也调用 `releaseHeldInputs`（`src/workbench/main.cpp:756`）。`tests/workbench_input.cpp:742-800` 现用真实 terminal key 和 pet button 覆盖 `InputState::reset()` 无 release edge 的路径，再断言 graceful release 清除两者。
+- **建议：** 为输入 reset 暴露 focus-lost/reset 事件，让消费者显式释放宿主状态，而不必从全 up 边沿间接推断。
+
 ### 同步验证触发 LightweightVK 弃用警告
-- **证据 / 触发：** View 在隔离链接 Wyrm、Vulkan SDK 1.4.363 环境中，以 `graphics::Device({.extent={1280,720}, .enableValidation=true, .enableValidationSync=true})` 创建空场景，`vkCreateInstance` 即输出 `VALIDATION-SETTINGS` warning：`syncval_submit_time_validation is deprecated, please use syncval_full_validation`。Assets 在 M2 离屏验证渲染（`build/art/render.log`，MessageID `0x7f1922d7`）、View 的四板 M2 Test 6（`build/view/m2/test6.log`）及 M3 独立 Release 验证运行（`build/view/hz/sync-check.log`）均见同一 warning；M3 验证运行 54 帧、0 validation errors。`cmake/WyrmPinnedSources.cmake:54-57` 固定 LightweightVK 1.4.14；`src/graphics/device.cpp:247-259` 将 `enableValidationSync` 传入后端配置。
+- **证据 / 触发：** View 在隔离链接 Wyrm、Vulkan SDK 1.4.363 环境中，以 `graphics::Device({.extent={1280,720}, .enableValidation=true, .enableValidationSync=true})` 创建空场景，`vkCreateInstance` 即输出 `VALIDATION-SETTINGS` warning：`syncval_submit_time_validation is deprecated, please use syncval_full_validation`。Assets 在 M2 离屏验证渲染（`build/art/render.log`，MessageID `0x7f1922d7`）、View 的四板 M2 Test 6（`build/view/m2/test6.log`）及 M3 Release 验证运行（`build/view/hz/sync-check.log`、最终 180 帧 `final-sync.log`）均见同一 warning；两次 M3 验证运行均无 validation errors。`cmake/WyrmPinnedSources.cmake:54-57` 固定 LightweightVK 1.4.14；`src/graphics/device.cpp:247-259` 将 `enableValidationSync` 传入后端配置。
 - **影响：** 验证测试即使没有场景绘制也会有弃用 warning；将所有 warning 当失败会造成误报。View 的验证测试应区分警告与 `Error`/`VUID`。
 - **绕行：** 测试保留 validation 与 synchronization validation，只将 CTest 失败匹配限制为 Vulkan 错误/`VUID`，不匹配所有 warning。
 - **建议：** 后续更新 LightweightVK/同步验证配置时改用 `syncval_full_validation`；更新前按错误级别/`VUID` 过滤测试输出。
@@ -101,6 +140,15 @@
 - **影响：** 过渡 mixer 无法仅靠 Wyrm target 头文件依赖编译；若另外编译 miniaudio 实现，还会与 Wyrm 后端重复定义/实现。
 - **绕行：** `tests/audio.cpp` 编译时单独定位并添加 `miniaudio.h` include 路径，再链接 Wyrm 编译进 `wyrm_audio` 的实现且不定义 `MINIAUDIO_IMPLEMENTATION`；无设备离线功能测试通过、未重复定义实现。此路径未由 `wyrm::audio` target 传递，且不代表真实设备播放已验证。
 - **建议：** 优先提供 Wyrm `AudioStream` 等公开 API，避免消费者直接依赖内部 miniaudio 头文件；若确定要支持这种直接集成，再由 Wyrm 明确导出稳定的头文件依赖。
+
+### 固定依赖下载缓存与 offline source cache 布局不一致
+- **证据 / 触发：** `cmake/WyrmPinnedSources.cmake:3-5` 将自动下载按 `_downloads/<name>-<sha>/<filename>` 分层保存；指定 `WYRM_SOURCE_CACHE_DIR` 时只查 `${WYRM_SOURCE_CACHE_DIR}/${filename}`（8-12），要求扁平目录，并继续核对 SHA-256。一次 clean Ninja Clang Release 配置在 `build/release-final.log` 下载固定的 stb `f1c79c...tar.gz` 时遇到 `[35; SSL connect error]`（源码 18-32、74）；该失败是网络/环境问题，不是渲染器缺陷。
+- **影响：** 网络下载失败时不能直接把既有每构建 `_downloads` 目录用作 `WYRM_SOURCE_CACHE_DIR`；需要先整理所有归档到一层目录。
+- **绕行：** 将 `build/m2-workbench/wyrm/_downloads/*/*.tar.gz` symlink 到被忽略的 `build/wyrm-source-cache`，并传入其绝对路径作为 `-DWYRM_SOURCE_CACHE_DIR`；保留 SHA 检查和 `TLS_VERIFY ON`，未关闭 TLS。
+- **建议：** 如此情形持续出现，可让 source cache 同时搜索 Wyrm 的分层 `_downloads` 布局，或提供生成扁平 cache 的小工具；当前不应把网络失败当作 Wyrm 图形问题。
+
+## 最终资产集成检查（无新增 Wyrm 摩擦）
+- Assets 报告套件增至 60 组，新增单端 `host_audio_out`（中心脚 `pin_0=IN`、`sound_0` 高 14.6 mm）；Blender 4.5.5 回读/适配检查 `build/art/parts/jack/preview.log` 的 grid/extremes/fit 通过；Wyrm 离屏加载日志 `build/art/parts/jack/wyrm.log` 显示 `Objects 19`，只有已记录的同步验证弃用 warning，比较图为 `build/art/parts/jack/compare.jpg`。Assets 报告先前 59 组哈希未变；未发现新增 Wyrm 摩擦。
 
 ## 已应用并完成总览烟测的 M1 相机/阴影设置
 
@@ -131,3 +179,11 @@
 - **影响 / 状态：** 此软件渲染演示耗用约 5 核且交互状态有延迟；原因未隔离，可能与 Lavapipe/测试环境有关，不据此归为 Wyrm 缺陷。
 - **绕行：** 截图完成后停止 app/server；需交互验收时使用硬件 Vulkan，或降低渲染负载。
 - **建议：** 在可控负载与硬件 present 路径分别复测后再归因；本次不提出 Wyrm 上游修改。
+
+## WSI 关闭路径观察（根因未归属）
+
+### Xvfb graceful close 后日志出现 X11 BadWindow
+- **证据 / 触发：** Bench 的 `build/m2-workbench/xvfb-m3-live-final.log` 精确记录 `BadWindow`、X11 Major opcode `3 (X_GetWindowAttributes)`、resource `0x400007`、serial `739`（当前 serial `740`）。报告的启动为 `env -u WAYLAND_DISPLAY VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' ... bitling_workbench --living`；完成工作台交互/截图后执行 `xdotool windowclose`。应用和 Xvfb 均退出，未残留进程，截图在关闭前已保存。Wyrm 源码路径：`Desktop::nextFrame` 检查 close 状态并轮询事件（`src/platform/desktop.cpp:44-47`）；`Desktop::Impl` 成员顺序为 Window、Device、VulkanPresenter（19-22），析构先释放 presenter；`VulkanPresenter::Impl::~Impl` drain 并销毁 swapchain/surface（`src/platform/vulkan_presenter.cpp:159-189`），随后 `Window::~Window()` 调用 `glfwDestroyWindow`（`src/platform/window.cpp:294-302`），最后一个窗口释放时调用 `glfwTerminate`（38-42）。这确认观察涉及 WSI 生命周期，但不能定位该 X11 请求由 Wyrm、GLFW 还是 Xvfb teardown 发出；Bench 特别更正为归因未确定。
+- **影响 / 状态：** 目前仅观察到关闭时日志噪声；退出、截图和进程清理均完成。不是模拟问题，尚不能归为已确认的 Wyrm 缺陷。
+- **绕行：** 验收时将其作为 teardown-only 输出，不影响截图/功能结论；没有消除错误输出的已验证绕行。
+- **建议：** 暂不屏蔽 X 错误或改 Wyrm；若在常规 X11 环境可复现，先保存带 X11 request/serial 的跟踪以确认请求发出点，再针对确认的关闭后窗口访问做防护或修正。

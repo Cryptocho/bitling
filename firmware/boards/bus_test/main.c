@@ -82,10 +82,10 @@ int main(void) {
             BITLING_UART_STATUS_TX_READY) == 0) {
         poll_uart();
     }
-    const uint32_t roleBit = UINT32_C(1) << 7;
-    const uint32_t input = BITLING_REG32(BITLING_GPIO_INPUT);
     BITLING_REG32(BITLING_UART0_TX) =
-        (input & roleBit) != 0 ? UINT32_C(0x3c) : UINT32_C(0xa5);
+        BITLING_REG32(BITLING_SYS_PERSISTENT_WORD) != 0
+            ? UINT32_C(0x3c)
+            : UINT32_C(0xa5);
 
     send_spi1_frame();
     send_parallel_frame();

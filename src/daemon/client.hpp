@@ -12,6 +12,7 @@ class Client {
 public:
     explicit Client(std::filesystem::path socketPath);
 
+    // Workbench frame and command requests have a bounded deadline.
     nlohmann::json request(const nlohmann::json& request) const;
     bool isConnected() const noexcept;
 

@@ -34,6 +34,9 @@ using json = nlohmann::json;
 constexpr std::size_t kMaxImageSize = 16 * 1024 * 1024;
 constexpr std::size_t kHostUartQueueCapacity = 64 * 1024;
 constexpr std::size_t kMaxJsonSize = 64 * 1024 * 1024;
+constexpr std::uint32_t kDefaultSocRamBytes = 8U * 1024U * 1024U;
+constexpr std::uint32_t kMinimumSocRamBytes = 4U * 1024U * 1024U;
+constexpr std::uint32_t kMaximumSocRamBytes = 16U * 1024U * 1024U;
 // Limit lock holds so daemon requests run between catch-up quanta.
 constexpr std::uint32_t kMaxQuantaPerStepLock = 1;
 
@@ -188,7 +191,8 @@ std::vector<std::uint8_t> readBinary(const std::filesystem::path& path) {
 }
 
 std::filesystem::path ensureBoardDirectory(
-    const std::filesystem::path& workspace, std::string_view id) {
+    const std::filesystem::path& workspace, std::string_view id,
+    std::vector<std::filesystem::path>* createdDirectories = nullptr) {
     const auto boards = workspace / "boards";
     const auto board = boards / std::string(id);
     for (const auto& path : {boards, board}) {
@@ -198,6 +202,9 @@ std::filesystem::path ensureBoardDirectory(
                 throw std::runtime_error("cannot create workspace directory " +
                                          path.string() + ": " +
                                          std::strerror(errno));
+            }
+            if (createdDirectories) {
+                createdDirectories->push_back(path);
             }
             if (::lstat(path.c_str(), &status) < 0) {
                 throw std::runtime_error("cannot inspect workspace directory " +
@@ -211,6 +218,28 @@ std::filesystem::path ensureBoardDirectory(
     }
     return board;
 }
+
+class EmptyDirectoryRollback final {
+public:
+    explicit EmptyDirectoryRollback(
+        const std::vector<std::filesystem::path>& directories)
+        : directories_(directories) {}
+
+    ~EmptyDirectoryRollback() {
+        if (!active_) {
+            return;
+        }
+        for (auto it = directories_.rbegin(); it != directories_.rend(); ++it) {
+            (void)::rmdir(it->c_str());
+        }
+    }
+
+    void commit() noexcept { active_ = false; }
+
+private:
+    const std::vector<std::filesystem::path>& directories_;
+    bool active_ = true;
+};
 
 bool validId(std::string_view value) {
     if (value.empty() || value.size() > 64) {
@@ -385,13 +414,60 @@ HostRfPeerConfig hostRfPeerFromJson(const json& value) {
     return config;
 }
 
+std::string entangledPeerRoleName(EntangledPeerRole role) {
+    switch (role) {
+    case EntangledPeerRole::Source:
+        return "source";
+    case EntangledPeerRole::Sink:
+        return "sink";
+    }
+    throw std::invalid_argument("invalid entangled peer role");
+}
+
+EntangledPeerRole parseEntangledPeerRole(std::string_view role) {
+    if (role == "source") {
+        return EntangledPeerRole::Source;
+    }
+    if (role == "sink") {
+        return EntangledPeerRole::Sink;
+    }
+    throw std::invalid_argument("unknown entangled peer role");
+}
+
+json entangledChannelPeerToJson(const EntangledChannelPeerConfig& config) {
+    return json{{"role", entangledPeerRoleName(config.role)},
+                {"channel_id", config.channel_id},
+                {"bind_address", config.bind_address},
+                {"bind_port", config.bind_port},
+                {"peer_address", config.peer_address},
+                {"peer_port", config.peer_port}};
+}
+
+EntangledChannelPeerConfig entangledChannelPeerFromJson(const json& value) {
+    EntangledChannelPeerConfig config;
+    config.trusted = false;
+    config.role = parseEntangledPeerRole(value.at("role").get<std::string>());
+    config.channel_id = value.at("channel_id").get<std::string>();
+    config.bind_address = value.at("bind_address").get<std::string>();
+    config.bind_port = value.at("bind_port").get<std::uint16_t>();
+    config.peer_address = value.at("peer_address").get<std::string>();
+    config.peer_port = value.at("peer_port").get<std::uint16_t>();
+    return config;
+}
+
 bool addPartAtFreePads(sim::Circuit& circuit, sim::Part& part,
                       const sim::Board& board) {
-    const float xOffset =
-        (part.kind == "led" || part.kind == "oled" || part.kind == "host_uart")
-            ? 0.5F : 0.0F;
-    const float zOffset =
-        (part.kind == "oled" || part.kind == "host_uart") ? 0.5F : 0.0F;
+    const std::vector<sim::PartLeadOffset> leads =
+        sim::Circuit::partLeadOffsets(part.kind);
+    const auto needsHalfHoleOffset = [&leads](bool xAxis) {
+        return std::any_of(
+            leads.begin(), leads.end(), [xAxis](const sim::PartLeadOffset& lead) {
+                const float coordinate = xAxis ? lead.xHoles : lead.zHoles;
+                return std::abs(coordinate - std::round(coordinate)) > 1.0e-4F;
+            });
+    };
+    const float xOffset = needsHalfHoleOffset(true) ? 0.5F : 0.0F;
+    const float zOffset = needsHalfHoleOffset(false) ? 0.5F : 0.0F;
     for (int z = 1; z < board.gridHeight - 1; ++z) {
         for (int x = 1; x < board.gridWidth - 1; ++x) {
             sim::Part candidate = part;
@@ -516,7 +592,7 @@ std::vector<std::uint8_t> encodeOledPng(const OledSnapshot& oled) {
 }
 
 Pin parsePin(std::string_view name) {
-    static constexpr std::array<std::pair<std::string_view, Pin>, 53> pins{{
+    static constexpr std::array<std::pair<std::string_view, Pin>, 80> pins{{
         {"UART0_TX", Pin::Uart0Tx},
         {"UART0_RX", Pin::Uart0Rx}, {"SPI0_SCK", Pin::Spi0Sck},
         {"SPI0_MOSI", Pin::Spi0Mosi}, {"SPI0_CS", Pin::Spi0Cs},
@@ -541,6 +617,18 @@ Pin parsePin(std::string_view name) {
         {"CONTACT4", Pin::Contact4}, {"CONTACT5", Pin::Contact5},
         {"I2C0_SCL", Pin::I2c0Scl}, {"I2C0_SDA", Pin::I2c0Sda},
         {"SCL", Pin::Scl}, {"SDA", Pin::Sda},
+        {"SPI1_SCK", Pin::Spi1Sck}, {"SPI1_MOSI", Pin::Spi1Mosi},
+        {"SPI1_CS", Pin::Spi1Cs}, {"D1", Pin::D1}, {"D2", Pin::D2},
+        {"D3", Pin::D3}, {"DC", Pin::Dc},
+        {"CONTACT0", Pin::Contact0}, {"CONTACT1", Pin::Contact1},
+        {"CONTACT6", Pin::Contact6}, {"CONTACT7", Pin::Contact7},
+        {"CONTACT8", Pin::Contact8}, {"CONTACT9", Pin::Contact9},
+        {"CONTACT10", Pin::Contact10}, {"CONTACT11", Pin::Contact11},
+        {"CONTACT12", Pin::Contact12}, {"CONTACT13", Pin::Contact13},
+        {"CONTACT14", Pin::Contact14}, {"CONTACT15", Pin::Contact15},
+        {"PLUS", Pin::Plus}, {"MINUS", Pin::Minus}, {"K", Pin::K},
+        {"COMMON", Pin::Common}, {"V5", Pin::V5}, {"Y", Pin::Y},
+        {"R", Pin::R}, {"G", Pin::G},
     }};
     if (name.starts_with("GPIO")) {
         unsigned index = 0;
@@ -578,13 +666,18 @@ std::string pinName(Pin pin) {
     if (index >= 32 && index < 59) {
         return std::string(basicNames[index - 32]);
     }
-    static constexpr std::array<std::string_view, 26> extendedNames{{
+    static constexpr std::array<std::string_view, 53> extendedNames{{
         "UART1_TX", "UART1_RX",
         "COLUMN0", "COLUMN1", "COLUMN2", "COLUMN3", "COLUMN4",
         "COLUMN5", "COLUMN6", "COLUMN7", "COLUMN8", "COLUMN9",
         "ROW0", "ROW1", "ROW2", "ROW3",
         "BLOCK_PRESENT", "PRESENT", "CONTACT2", "CONTACT3", "CONTACT4",
         "CONTACT5", "I2C0_SCL", "I2C0_SDA", "SCL", "SDA",
+        "SPI1_SCK", "SPI1_MOSI", "SPI1_CS", "D1", "D2", "D3", "DC",
+        "CONTACT0", "CONTACT1", "CONTACT6", "CONTACT7", "CONTACT8",
+        "CONTACT9", "CONTACT10", "CONTACT11", "CONTACT12", "CONTACT13",
+        "CONTACT14", "CONTACT15", "PLUS", "MINUS", "K", "COMMON", "V5",
+        "Y", "R", "G",
     }};
     if (index >= 75 && index - 75 < extendedNames.size()) {
         return std::string(extendedNames[index - 75]);
@@ -708,6 +801,10 @@ void Workspace::load(WorkspaceOptions options) {
             options.demo ? "--demo is only allowed for a new workspace"
                          : "--living is only allowed for a new workspace");
     }
+    std::vector<std::filesystem::path> startupCreatedDirectories;
+    startupCreatedDirectories.reserve(circuit_.boards().size() + 1);
+    EmptyDirectoryRollback startupDirectoryRollback(
+        startupCreatedDirectories);
 
     sim::Layout layout;
     if (deskText) {
@@ -725,6 +822,37 @@ void Workspace::load(WorkspaceOptions options) {
         }
         layout = layoutFromJson(workspace.at("layout"));
         validateLayoutIds(layout);
+        burnedLeds_.clear();
+        burnedRgbLedChannels_.clear();
+        if (workspace.contains("led_faults")) {
+            const json& faults = workspace.at("led_faults");
+            if (!faults.is_object()) {
+                throw std::runtime_error("led_faults config must be an object");
+            }
+            for (const auto& [id, state] : faults.items()) {
+                if (!validId(id)) {
+                    throw std::runtime_error("invalid LED fault component ID");
+                }
+                if (state.is_boolean()) {
+                    if (state.get<bool>()) {
+                        burnedLeds_.insert(id);
+                    }
+                    continue;
+                }
+                if (!state.is_array() || state.size() != 3) {
+                    throw std::runtime_error(
+                        "RGB LED fault state must have three channels");
+                }
+                std::array<bool, 3> channels{};
+                for (std::size_t i = 0; i < channels.size(); ++i) {
+                    channels[i] = state.at(i).get<bool>();
+                }
+                if (std::any_of(channels.begin(), channels.end(),
+                                [](bool faulted) { return faulted; })) {
+                    burnedRgbLedChannels_.emplace(id, channels);
+                }
+            }
+        }
         hostSocketSettings_.clear();
         if (workspace.contains("host_sockets")) {
             const json& settings = workspace.at("host_sockets");
@@ -749,6 +877,17 @@ void Workspace::load(WorkspaceOptions options) {
             hostRfPeerSettings_ =
                 hostRfPeerFromJson(workspace.at("host_rf_peer"));
         }
+        hostEntangledPeerSettings_.reset();
+        if (workspace.contains("host_entangled_peer") &&
+            !workspace.at("host_entangled_peer").is_null()) {
+            if (!workspace.at("host_entangled_peer").is_object()) {
+                throw std::runtime_error(
+                    "host_entangled_peer config must be an object");
+            }
+            hostEntangledPeerSettings_ =
+                entangledChannelPeerFromJson(
+                    workspace.at("host_entangled_peer"));
+        }
     } else {
         lastCheckpointEpoch_ = wallSeconds();
     }
@@ -764,16 +903,19 @@ void Workspace::load(WorkspaceOptions options) {
     } else if (deskText) {
         circuit_.restore(layout);
     }
+    restoreLedFaultsLocked();
 
     const std::uint64_t now = wallSeconds();
     const std::uint64_t offlineSeconds =
         now >= lastCheckpointEpoch_ ? now - lastCheckpointEpoch_ : 0;
     layout = circuit_.layout();
+    startupCreatedDirectories.reserve(circuit_.boards().size() + 1);
     for (const sim::Board& board : layout.boards) {
         if (!validId(board.id)) {
             throw std::runtime_error("invalid board ID in workspace layout");
         }
-        const auto boardDirectory = ensureBoardDirectory(directory_, board.id);
+        const auto boardDirectory = ensureBoardDirectory(
+            directory_, board.id, &startupCreatedDirectories);
         const bool presetWorkspace = options.demo || options.living;
         auto image = presetWorkspace
             ? readBinary(firmwareDirectory_ / demoFirmwareName(board))
@@ -908,8 +1050,37 @@ void Workspace::load(WorkspaceOptions options) {
         });
     }
 
+    if (options.hostEntangledPeer) {
+        EntangledChannelPeerConfig peer = *options.hostEntangledPeer;
+        if (!sim::validChannelName(peer.channel_id) ||
+            peer.channel_id.size() >
+                EntangledChannelPeer::kMaxChannelIdBytes) {
+            throw std::invalid_argument(
+                "--host-entangled-peer needs a valid transport channel name");
+        }
+        const bool channelExists = std::any_of(
+            circuit_.parts().begin(), circuit_.parts().end(),
+            [&peer](const sim::Part& part) {
+                return part.kind == "entangled_pin" &&
+                       part.channelId == peer.channel_id;
+            });
+        if (!channelExists) {
+            throw std::invalid_argument(
+                "--host-entangled-peer requires an existing local "
+                "entangled_pin channel: " + peer.channel_id);
+        }
+        peer.trusted = true;
+        if (!hostEntangledPeer_.activate(peer)) {
+            throw std::runtime_error(
+                "could not activate host_entangled_peer");
+        }
+        peer.trusted = false;
+        hostEntangledPeerSettings_ = std::move(peer);
+    }
+
     reconcileHostUartsLocked();
     saveLocked();
+    startupDirectoryRollback.commit();
 }
 
 std::filesystem::path Workspace::directory() const {
@@ -1081,10 +1252,69 @@ void Workspace::saveDeskLocked() {
         {"layout", layoutToJson(circuit_.layout())},
         {"host_sockets", std::move(hostSockets)},
     };
+    json ledFaults = json::object();
+    for (const std::string& id : burnedLeds_) {
+        ledFaults[id] = true;
+    }
+    for (const auto& [id, channels] : burnedRgbLedChannels_) {
+        ledFaults[id] = channels;
+    }
+    if (!ledFaults.empty()) {
+        state["led_faults"] = std::move(ledFaults);
+    }
     if (hostRfPeerSettings_) {
         state["host_rf_peer"] = hostRfPeerToJson(*hostRfPeerSettings_);
     }
+    if (hostEntangledPeerSettings_) {
+        state["host_entangled_peer"] =
+            entangledChannelPeerToJson(*hostEntangledPeerSettings_);
+    }
     atomicWriteText(directory_ / "desk.json", state.dump(2) + "\n");
+}
+
+void Workspace::restoreLedFaultsLocked() {
+    for (auto it = burnedLeds_.begin(); it != burnedLeds_.end();) {
+        const bool isLed = circuit_.led(*it).has_value();
+        if (!isLed) {
+            it = burnedLeds_.erase(it);
+            continue;
+        }
+        desk_.restoreLedFault(*it);
+        ++it;
+    }
+    for (auto it = burnedRgbLedChannels_.begin();
+         it != burnedRgbLedChannels_.end();) {
+        const auto part = findPartLocked(it->first);
+        if (!part || part->kind != "led_rgb") {
+            it = burnedRgbLedChannels_.erase(it);
+            continue;
+        }
+        desk_.restoreRgbLedFaults(it->first, it->second);
+        ++it;
+    }
+}
+
+bool Workspace::updateLedFaultsLocked() {
+    std::set<std::string, std::less<>> burnedLeds;
+    std::map<std::string, std::array<bool, 3>, std::less<>> burnedRgbChannels;
+    for (const sim::Part& part : circuit_.parts()) {
+        if (const auto led = circuit_.led(part.id); led && led->fault) {
+            burnedLeds.insert(part.id);
+        } else if (part.kind == "led_rgb") {
+            const auto rgb = desk_.rgbLed(part.id);
+            if (std::any_of(rgb.faulted.begin(), rgb.faulted.end(),
+                            [](bool faulted) { return faulted; })) {
+                burnedRgbChannels.emplace(part.id, rgb.faulted);
+            }
+        }
+    }
+    if (burnedLeds == burnedLeds_ &&
+        burnedRgbChannels == burnedRgbLedChannels_) {
+        return false;
+    }
+    burnedLeds_ = std::move(burnedLeds);
+    burnedRgbLedChannels_ = std::move(burnedRgbChannels);
+    return true;
 }
 
 void Workspace::saveBoardLocked(const sim::Board& board) {
@@ -1132,6 +1362,24 @@ json Workspace::boardJson(const sim::Board& board) const {
     return json{
         {"id", board.id},
         {"chip", chipName(board.chip)},
+        {"substrate_asset", board.substrateAsset},
+        {"shell_asset", board.shellAsset},
+        {"shell_transform",
+         {{"position_meters",
+           {board.shellTransform.positionMeters.x,
+            board.shellTransform.positionMeters.y,
+            board.shellTransform.positionMeters.z}},
+          {"rotation_radians",
+           {board.shellTransform.rotationRadians.x,
+            board.shellTransform.rotationRadians.y,
+            board.shellTransform.rotationRadians.z}}}},
+        {"grid_width", board.gridWidth},
+        {"grid_height", board.gridHeight},
+        {"soc_ram_bytes", board.chip == Chip::SOC1
+                              ? (board.ramBytes == 0
+                                     ? kDefaultSocRamBytes
+                                     : board.ramBytes)
+                              : 0U},
         {"powered", board.powered},
         {"flash_bytes", firmware == firmwareImages_.end()
                             ? std::size_t{0}
@@ -1155,6 +1403,7 @@ json Workspace::partJson(const sim::Part& part) const {
                       part.transform.rotationRadians.z}},
         {"normalized_value", part.normalizedValue},
         {"resistance_ohms", part.resistanceOhms},
+        {"capacitance_farads", part.capacitanceFarads},
         {"chrono_elapsed_seconds", part.chronoElapsedSeconds},
         {"chrono_unix_epoch_seconds", part.chronoUnixEpochSeconds},
         {"channel_id", part.channelId},
@@ -1269,6 +1518,8 @@ nlohmann::json Workspace::dispatch(const nlohmann::json& request) {
 
 ApplyResult Workspace::applyCommandLocked(const Command& command) {
     bool hostUartPartChanged = false;
+    const auto* addBoard = std::get_if<AddBoard>(&command);
+    const auto* removePart = std::get_if<RemovePart>(&command);
     if (const auto* place = std::get_if<PlacePart>(&command)) {
         hostUartPartChanged = place->kind == "host_uart";
     }
@@ -1290,9 +1541,21 @@ ApplyResult Workspace::applyCommandLocked(const Command& command) {
             }
         }
     }
+    if (addBoard &&
+        (!validId(addBoard->board.id) || findBoardLocked(addBoard->board.id) ||
+         findPartLocked(addBoard->board.id))) {
+        return {false, false, std::nullopt};
+    }
     const ApplyResult result = apply(desk_, circuit_, command);
+    if (result.applied && removePart) {
+        burnedLeds_.erase(removePart->id);
+        burnedRgbLedChannels_.erase(removePart->id);
+    }
     if (result.applied && result.layoutChanged) {
         ++layoutRevision_;
+        if (addBoard) {
+            saveBoardLocked(addBoard->board);
+        }
         saveDeskLocked();
         if (hostUartPartChanged) {
             reconcileHostUartsLocked();
@@ -1376,6 +1639,59 @@ json Workspace::dispatchLocked(const json& request) {
         sim::Board board;
         board.id = id;
         board.chip = parseChip(params.value("chip", std::string("BL-M0")));
+        const bool hasWidth = params.contains("grid_width");
+        const bool hasHeight = params.contains("grid_height");
+        if (hasWidth != hasHeight) {
+            throw std::invalid_argument(
+                "grid_width and grid_height must be provided together");
+        }
+        const std::string substrate =
+            params.value("substrate_asset", std::string{});
+        if (substrate.empty()) {
+            board.gridWidth =
+                hasWidth ? params.at("grid_width").get<int>() : 20;
+            board.gridHeight =
+                hasHeight ? params.at("grid_height").get<int>() : 14;
+            board.substrateAsset =
+                board.gridWidth == 36 && board.gridHeight == 24
+                    ? "perfboard_36x24"
+                    : "perfboard";
+        } else if (substrate == "perfboard_36x24") {
+            board.substrateAsset = substrate;
+            board.gridWidth =
+                hasWidth ? params.at("grid_width").get<int>() : 36;
+            board.gridHeight =
+                hasHeight ? params.at("grid_height").get<int>() : 24;
+        } else if (substrate == "perfboard") {
+            board.substrateAsset = substrate;
+            board.gridWidth =
+                hasWidth ? params.at("grid_width").get<int>() : 20;
+            board.gridHeight =
+                hasHeight ? params.at("grid_height").get<int>() : 14;
+        } else {
+            throw std::invalid_argument("unsupported board substrate: " +
+                                        substrate);
+        }
+        const bool standardPerfboard =
+            board.substrateAsset == "perfboard" &&
+            board.gridWidth == 20 && board.gridHeight == 14;
+        const bool largePerfboard =
+            board.substrateAsset == "perfboard_36x24" &&
+            board.gridWidth == 36 && board.gridHeight == 24;
+        if (!standardPerfboard && !largePerfboard) {
+            throw std::invalid_argument(
+                "supported perfboards are 20x14 and 36x24");
+        }
+        const std::uint32_t ramBytes =
+            params.value("soc_ram_bytes", std::uint32_t{0});
+        if (ramBytes != 0 &&
+            (board.chip != Chip::SOC1 ||
+             ramBytes < kMinimumSocRamBytes ||
+             ramBytes > kMaximumSocRamBytes)) {
+            throw std::invalid_argument(
+                "SOC RAM must be 4-16 MiB and requires a BL-SOC1 board");
+        }
+        board.ramBytes = ramBytes;
         if (!circuit_.addBoard(board)) {
             throw std::invalid_argument("could not add board: " + id);
         }
@@ -1482,6 +1798,8 @@ json Workspace::dispatchLocked(const json& request) {
         part.id = id;
         part.kind = kind;
         part.board = params.value("board", std::string{});
+        part.normalizedValue =
+            params.value("normalized_value", part.normalizedValue);
         if (part.board.empty() && !circuit_.boards().empty()) {
             part.board = circuit_.boards().front().id;
         }
@@ -1513,13 +1831,26 @@ json Workspace::dispatchLocked(const json& request) {
             }
         } else if (kind == "entangled_pin") {
             part.channelId = params.value("channel_id", std::string{});
-            if (part.channelId.empty()) {
+            if (!sim::validChannelName(part.channelId)) {
                 throw std::invalid_argument(
-                    "entangled_pin needs a channel_id");
+                    "entangled_pin needs a non-empty, valid channel_id");
             }
-        } else if (kind != "oled" && kind != "button" && kind != "pot" &&
-                   kind != "speaker" && kind != "piezo" &&
-                   kind != "echo_crystal") {
+        } else if (kind == "capacitor") {
+            part.capacitanceFarads =
+                params.value("capacitance_farads", part.capacitanceFarads);
+            if (!std::isfinite(part.capacitanceFarads) ||
+                part.capacitanceFarads <= 0.0) {
+                throw std::invalid_argument(
+                    "capacitor capacitance must be finite and positive");
+            }
+        }
+        const bool supportedKind = std::any_of(
+            sim::Circuit::supportedPartCatalog().begin(),
+            sim::Circuit::supportedPartCatalog().end(),
+            [&](const sim::PartCatalogItem& item) {
+                return item.kind == kind;
+            });
+        if (!supportedKind) {
             throw std::invalid_argument("unsupported part kind: " + kind);
         }
         if (params.contains("transform")) {
@@ -1588,6 +1919,8 @@ json Workspace::dispatchLocked(const json& request) {
         if (!circuit_.removePart(id)) {
             throw std::invalid_argument("could not remove part: " + id);
         }
+        burnedLeds_.erase(id);
+        burnedRgbLedChannels_.erase(id);
         ++layoutRevision_;
         saveDeskLocked();
         if (part->kind == "host_uart") {
@@ -1811,6 +2144,17 @@ json Workspace::dispatchLocked(const json& request) {
         }
         return result;
     }
+    if (method == "host_entangled_peer.status") {
+        json result{{"active", hostEntangledPeer_.enabled()},
+                    {"bound_port", hostEntangledPeer_.boundPort()}};
+        if (hostEntangledPeerSettings_) {
+            result["config"] =
+                entangledChannelPeerToJson(*hostEntangledPeerSettings_);
+        } else {
+            result["config"] = nullptr;
+        }
+        return result;
+    }
     if (method == "host_uart.enable") {
         const std::string id = params.at("id").get<std::string>();
         const auto selectedPart = findPartLocked(id);
@@ -1895,22 +2239,22 @@ void Workspace::stepLocked(std::uint32_t quanta) {
     }
     pumpHostUartsLocked();
     pumpHostSocketsLocked();
-    if (hostRfPeer_.enabled()) {
+    if (hostRfPeer_.enabled() || hostEntangledPeer_.enabled()) {
         for (std::uint32_t i = 0; i < quanta; ++i) {
-            try {
-                (void)hostRfPeer_.poll(desk_.rfEther());
-            } catch (...) {
-                hostRfPeer_.deactivate();
-                hostRfTxQueue_.clear();
-                desk_.setRfTxCallback({});
-                const std::uint32_t remaining = quanta - i;
-                desk_.step(remaining);
-                quanta_ += remaining;
-                break;
+            if (hostRfPeer_.enabled()) {
+                try {
+                    (void)hostRfPeer_.poll(desk_.rfEther());
+                } catch (...) {
+                    hostRfPeer_.deactivate();
+                    hostRfTxQueue_.clear();
+                    desk_.setRfTxCallback({});
+                }
             }
+            receiveHostEntangledPeerLocked();
             desk_.step(1);
             ++quanta_;
             pumpHostRfPeerLocked();
+            pumpHostEntangledPeerLocked();
         }
     } else {
         desk_.step(quanta);
@@ -1951,6 +2295,7 @@ void Workspace::updateDebugExecutionLocked() {
 }
 
 void Workspace::updateGuestPersistenceLocked() {
+    const bool ledFaultChanged = updateLedFaultsLocked();
     std::vector<sim::Board> changedBoards;
     for (const sim::Board& board : circuit_.boards()) {
         bool changed = false;
@@ -1967,7 +2312,7 @@ void Workspace::updateGuestPersistenceLocked() {
             changedBoards.push_back(board);
         }
     }
-    if (!changedBoards.empty()) {
+    if (!changedBoards.empty() || ledFaultChanged) {
         (void)refreshChronosLocked();
         for (const sim::Board& board : changedBoards) {
             saveBoardLocked(board);
@@ -2225,6 +2570,61 @@ void Workspace::pumpHostSocketsLocked() {
     }
 }
 
+void Workspace::receiveHostEntangledPeerLocked() {
+    if (!hostEntangledPeer_.enabled() ||
+        !hostEntangledPeerSettings_ ||
+        hostEntangledPeerSettings_->role != EntangledPeerRole::Sink) {
+        return;
+    }
+    try {
+        const std::optional<EntangledChannelUpdate> update =
+            hostEntangledPeer_.poll();
+        if (!update ||
+            update->channel_id != hostEntangledPeerSettings_->channel_id) {
+            return;
+        }
+        const auto pin = std::find_if(
+            circuit_.parts().begin(), circuit_.parts().end(),
+            [this](const sim::Part& part) {
+                return part.kind == "entangled_pin" &&
+                       part.channelId ==
+                           hostEntangledPeerSettings_->channel_id;
+            });
+        if (pin != circuit_.parts().end()) {
+            desk_.queueAnalogSamples({pin->id, Pin::A}, update->samples);
+        }
+    } catch (...) {
+        hostEntangledPeer_.deactivate();
+    }
+}
+
+void Workspace::pumpHostEntangledPeerLocked() {
+    if (!hostEntangledPeer_.enabled() ||
+        !hostEntangledPeerSettings_ ||
+        hostEntangledPeerSettings_->role != EntangledPeerRole::Source) {
+        return;
+    }
+    const auto pin = std::find_if(
+        circuit_.parts().begin(), circuit_.parts().end(),
+        [this](const sim::Part& part) {
+            return part.kind == "entangled_pin" &&
+                   part.channelId == hostEntangledPeerSettings_->channel_id;
+        });
+    if (pin == circuit_.parts().end()) {
+        return;
+    }
+    try {
+        const std::vector<float> samples =
+            desk_.pinSamples({pin->id, Pin::A},
+                             kEntangledSamplesPerUpdate);
+        if (samples.size() == kEntangledSamplesPerUpdate) {
+            (void)hostEntangledPeer_.sendSamples(samples);
+        }
+    } catch (...) {
+        hostEntangledPeer_.deactivate();
+    }
+}
+
 void Workspace::closeBridges() {
     std::lock_guard lock(mutex_);
     for (const auto& [bridgeId, uart] : hostUarts_) {
@@ -2243,6 +2643,7 @@ void Workspace::closeBridges() {
     desk_.setRfTxCallback({});
     hostRfPeer_.deactivate();
     hostRfTxQueue_.clear();
+    hostEntangledPeer_.deactivate();
 }
 
 } // namespace bitling::daemon

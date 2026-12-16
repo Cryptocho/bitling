@@ -28,6 +28,8 @@ struct PartFrame final {
     std::string id;
     std::string kind;
     std::optional<LedSnapshot> led;
+    std::optional<RgbLedSnapshot> rgbLed;
+    std::optional<RegulatorSnapshot> regulator;
     std::optional<OledSnapshot> display;
     std::optional<PanelSnapshot> panel;
     // False only on a socket delta; Session restores cached bytes before return.
@@ -35,9 +37,12 @@ struct PartFrame final {
     std::optional<KeyboardMatrixSnapshot> keyboard;
     std::optional<ButtonSnapshot> button;
     std::optional<ChronoSnapshot> chrono;
+    // Persisted normalized control value for pot/toggle/regulator/encoder parts.
+    std::optional<float> normalizedValue;
     std::optional<PotentiometerSnapshot> knob;
     std::optional<EchoCrystalSnapshot> echoCrystal;
     std::optional<EntangledPinSnapshot> entangledPin;
+    std::optional<EtherSenseSnapshot> etherSense;
 };
 
 struct AudioBlock final {
@@ -67,6 +72,9 @@ struct Frame final {
     std::optional<sim::Layout> layout;
     std::vector<BoardSnapshot> boards;
     std::vector<PartFrame> parts;
+    std::map<std::string, std::vector<std::string>, std::less<>>
+        compatibleShells;
+    std::vector<std::string> namedChannels;
     std::vector<AudioSourceFrame> audioSources;
     std::vector<AudioBlock> audio;
     std::optional<ProbeFrame> probe;
@@ -76,9 +84,12 @@ struct PlacePart final {
     std::string kind;
     std::string board;
     sim::Transform transform;
+    std::string channelId;
 };
+struct AddBoard final { sim::Board board; };
 struct MovePart final { std::string id; sim::Transform transform; };
 struct MoveBoard final { std::string id; sim::Transform transform; };
+struct SetBoardShell final { std::string board; std::string shellAsset; };
 struct RemovePart final { std::string id; };
 struct SolderPad final { sim::Pad pad; };
 struct WickPad final { sim::Pad pad; };
@@ -89,6 +100,7 @@ struct DisconnectPads final { sim::Pad a; sim::Pad b; };
 struct ConnectPins final { PinRef a; PinRef b; ConnectionKind kind = ConnectionKind::Wire; };
 struct DisconnectPins final { PinRef a; PinRef b; ConnectionKind kind = ConnectionKind::Wire; };
 struct SetPower final { std::string board; bool powered = true; };
+struct SetSwitch final { std::string id; bool enabled = false; };
 struct SetButton final { std::string id; bool pressed = false; };
 struct SetKey final {
     std::string id;
@@ -97,13 +109,15 @@ struct SetKey final {
     bool pressed = false;
 };
 struct SetKnob final { std::string id; float normalizedValue = 0.5F; };
+struct RotateEncoder final { std::string id; int steps = 0; };
+struct SetChannel final { std::string id; std::string channelId; };
 struct SetPull final { PinRef pin; Pull pull = Pull::None; };
 
-using Command = std::variant<PlacePart, MovePart, MoveBoard, RemovePart,
-                             SolderPad, WickPad, SolderPads, WickPads,
+using Command = std::variant<PlacePart, AddBoard, MovePart, MoveBoard, RemovePart,
+                             SetBoardShell, SolderPad, WickPad, SolderPads, WickPads,
                              ConnectPads, DisconnectPads, ConnectPins,
-                             DisconnectPins, SetPower, SetButton, SetKey,
-                             SetKnob, SetPull>;
+                             DisconnectPins, SetPower, SetSwitch, SetButton, SetKey,
+                             SetKnob, RotateEncoder, SetChannel, SetPull>;
 
 struct ApplyResult final {
     bool applied = false;

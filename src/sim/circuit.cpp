@@ -19,6 +19,94 @@ constexpr float kHalfTurn = 1.57079632679489661923F;
 constexpr float kTolerance = 0.001F;
 constexpr std::string_view kM0 = "m0";
 constexpr std::string_view kDsp1 = "dsp1";
+constexpr std::size_t kMiB = 1024U * 1024U;
+constexpr std::array<std::string_view, 6> kShellAssets = {
+    "scope_case", "synth_case", "pet_case", "motherboard_tray",
+    "terminal_case", "radio_case"};
+
+bool supportedSubstrate(const Board& board) noexcept {
+    return (board.substrateAsset == "perfboard" && board.gridWidth == 20 &&
+            board.gridHeight == 14) ||
+           (board.substrateAsset == "perfboard_36x24" && board.gridWidth == 36 &&
+            board.gridHeight == 24);
+}
+
+bool shellFitsBoard(const Board& board, std::string_view shellAsset) noexcept {
+    return board.substrateAsset == "perfboard" && board.gridWidth == 20 &&
+           board.gridHeight == 14 &&
+           std::find(kShellAssets.begin(), kShellAssets.end(), shellAsset) !=
+               kShellAssets.end();
+}
+
+bool nextCodePoint(std::string_view text, std::size_t& offset,
+                   std::uint32_t& codePoint) noexcept {
+    if (offset >= text.size()) {
+        return false;
+    }
+    const auto byte = [&](std::size_t index) {
+        return static_cast<unsigned char>(text[index]);
+    };
+    const unsigned char first = byte(offset);
+    if (first <= 0x7fU) {
+        codePoint = first;
+        ++offset;
+        return true;
+    }
+    if (first >= 0xc2U && first <= 0xdfU && offset + 1U < text.size()) {
+        const unsigned char second = byte(offset + 1U);
+        if ((second & 0xc0U) != 0x80U) {
+            return false;
+        }
+        codePoint = ((first & 0x1fU) << 6U) | (second & 0x3fU);
+        offset += 2U;
+        return true;
+    }
+    if (first >= 0xe0U && first <= 0xefU && offset + 2U < text.size()) {
+        const unsigned char second = byte(offset + 1U);
+        const unsigned char third = byte(offset + 2U);
+        if ((second & 0xc0U) != 0x80U || (third & 0xc0U) != 0x80U ||
+            (first == 0xe0U && second < 0xa0U) ||
+            (first == 0xedU && second >= 0xa0U)) {
+            return false;
+        }
+        codePoint = ((first & 0x0fU) << 12U) |
+                    ((second & 0x3fU) << 6U) | (third & 0x3fU);
+        offset += 3U;
+        return true;
+    }
+    if (first >= 0xf0U && first <= 0xf4U && offset + 3U < text.size()) {
+        const unsigned char second = byte(offset + 1U);
+        const unsigned char third = byte(offset + 2U);
+        const unsigned char fourth = byte(offset + 3U);
+        if ((second & 0xc0U) != 0x80U || (third & 0xc0U) != 0x80U ||
+            (fourth & 0xc0U) != 0x80U ||
+            (first == 0xf0U && second < 0x90U) ||
+            (first == 0xf4U && second >= 0x90U)) {
+            return false;
+        }
+        codePoint = ((first & 0x07U) << 18U) |
+                    ((second & 0x3fU) << 12U) |
+                    ((third & 0x3fU) << 6U) | (fourth & 0x3fU);
+        offset += 4U;
+        return true;
+    }
+    return false;
+}
+
+bool controlCodePoint(std::uint32_t codePoint) noexcept {
+    return codePoint <= 0x1fU ||
+           (codePoint >= 0x7fU && codePoint <= 0x9fU);
+}
+
+bool whitespaceCodePoint(std::uint32_t codePoint) noexcept {
+    return (codePoint >= 0x09U && codePoint <= 0x0dU) ||
+           codePoint == 0x20U || codePoint == 0x00a0U ||
+           codePoint == 0x1680U ||
+           (codePoint >= 0x2000U && codePoint <= 0x200aU) ||
+           codePoint == 0x2028U || codePoint == 0x2029U ||
+           codePoint == 0x202fU || codePoint == 0x205fU ||
+           codePoint == 0x3000U;
+}
 
 struct PadHash final {
     std::size_t operator()(const Pad& pad) const noexcept {
@@ -34,6 +122,7 @@ struct Lead final {
     float x;
     float z;
     std::string device;
+    bool boardSignal = false;
 };
 
 bool finite(const Vec3& value) noexcept {
@@ -73,23 +162,142 @@ Vec3 transformPoint(const Transform& transform, Vec3 local) noexcept {
             transform.positionMeters.z + rotated.z};
 }
 
+std::vector<Pad> m0PinPositions(std::string_view board);
+std::vector<Pad> dsp1PinPositions(std::string_view board, int frontRow,
+                                  int backRow);
+std::array<Pin, 20> m0Pins();
+std::array<Pin, 36> dsp1Pins();
+std::vector<Pad> soc1PinPositions(std::string_view board);
+std::array<Pin, 52> soc1Pins();
+
+std::optional<Chip> chipPackage(std::string_view kind) noexcept {
+    if (kind == "BL-M0") return Chip::M0;
+    if (kind == "BL-DSP1") return Chip::DSP1;
+    if (kind == "BL-SOC1") return Chip::SOC1;
+    return std::nullopt;
+}
+
 std::vector<Lead> leadsFor(const Part& part) {
     const auto lead = [&part](Pin pin, float x, float z,
                               std::string device = {}) -> Lead {
-        return {pin, x, z, device.empty() ? part.id : std::move(device)};
+        return {pin, x, z, device.empty() ? part.id : std::move(device), false};
     };
+    const auto boardLead = [&part](Pin pin, float x, float z) -> Lead {
+        return {pin, x, z, part.board, true};
+    };
+
+    if (!part.fixed && chipPackage(part.kind)) {
+        std::vector<Pad> positions;
+        std::vector<Pin> pins;
+        float centerX = 0.0F;
+        float centerZ = 0.0F;
+        if (part.kind == "BL-M0") {
+            const auto pinPositions = m0PinPositions(part.board);
+            const auto pinTypes = m0Pins();
+            positions = pinPositions;
+            pins.assign(pinTypes.begin(), pinTypes.end());
+            centerX = 8.5F;
+            centerZ = 5.0F;
+        } else if (part.kind == "BL-DSP1") {
+            const auto pinPositions = dsp1PinPositions(part.board, 8, 2);
+            const auto pinTypes = dsp1Pins();
+            positions = pinPositions;
+            pins.assign(pinTypes.begin(), pinTypes.end());
+            centerX = 9.5F;
+            centerZ = 5.0F;
+        } else {
+            positions = soc1PinPositions(part.board);
+            const auto pinTypes = soc1Pins();
+            pins.assign(pinTypes.begin(), pinTypes.end());
+            centerX = 6.5F;
+            centerZ = 6.5F;
+        }
+        std::vector<Lead> leads;
+        leads.reserve(positions.size());
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            leads.push_back(boardLead(pins[i],
+                                      static_cast<float>(positions[i].x) - centerX,
+                                      static_cast<float>(positions[i].z) - centerZ));
+        }
+        return leads;
+    }
+    if (chipPackage(part.kind)) {
+        return {};
+    }
 
     if (part.kind == "led") {
         return {lead(Pin::A, -0.5F, 0), lead(Pin::B, 0.5F, 0)};
     }
-    if (part.kind == "resistor") {
+    if (part.kind == "led_green" || part.kind == "led_amber" ||
+        part.kind == "led_cyan" || part.kind == "led_white") {
+        return {lead(Pin::A, -0.5F, 0), lead(Pin::B, 0.5F, 0)};
+    }
+    if (part.kind == "led_rgb") {
+        return {lead(Pin::R, -1.5F, 0), lead(Pin::K, -0.5F, 0),
+                lead(Pin::G, 0.5F, 0), lead(Pin::B, 1.5F, 0)};
+    }
+    if (part.kind == "resistor" || part.kind == "resistor_1k" ||
+        part.kind == "resistor_4k7" || part.kind == "resistor_10k" ||
+        part.kind == "resistor_100k") {
         return {lead(Pin::A, -2, 0), lead(Pin::B, 2, 0)};
     }
+    if (part.kind == "diode") {
+        return {lead(Pin::A, -2, 0), lead(Pin::K, 2, 0)};
+    }
+    if (part.kind == "capacitor") {
+        return {lead(Pin::Plus, -0.5F, 0), lead(Pin::Minus, 0.5F, 0)};
+    }
+    if (part.kind == "toggle") {
+        return {lead(Pin::A, -1, 0), lead(Pin::B, 1, 0)};
+    }
+    if (part.kind == "regulator") {
+        return {lead(Pin::Gnd, -1, 0), lead(Pin::V5, 0, 0),
+                lead(Pin::Vcc, 1, 0)};
+    }
+    if (part.kind == "encoder") {
+        return {lead(Pin::A, -1, 0), lead(Pin::Common, 0, 0),
+                lead(Pin::B, 1, 0)};
+    }
+    if (part.kind == "gate_and" || part.kind == "gate_or" ||
+        part.kind == "gate_xor" || part.kind == "gate_nand" ||
+        part.kind == "gate_nor") {
+        return {lead(Pin::A, -1, 0), lead(Pin::B, 0, 0),
+                lead(Pin::Y, 1, 0)};
+    }
+    if (part.kind == "gate_not") {
+        return {lead(Pin::A, -1, 0), lead(Pin::Y, 1, 0)};
+    }
+    if (part.kind == "74HC595") {
+        constexpr std::array<Pin, 16> pins = {
+            Pin::Contact0, Pin::Contact1, Pin::Contact2, Pin::Contact3,
+            Pin::Contact4, Pin::Contact5, Pin::Contact6, Pin::Contact7,
+            Pin::Contact8, Pin::Contact9, Pin::Contact10, Pin::Contact11,
+            Pin::Contact12, Pin::Contact13, Pin::Contact14, Pin::Contact15,
+        };
+        constexpr std::array<std::pair<float, float>, 16> offsets = {{
+            {-3.5F, 1.5F}, {-2.5F, 1.5F}, {-1.5F, 1.5F}, {-0.5F, 1.5F},
+            {0.5F, 1.5F}, {1.5F, 1.5F}, {2.5F, 1.5F}, {3.5F, 1.5F},
+            {3.5F, -1.5F}, {2.5F, -1.5F}, {1.5F, -1.5F}, {0.5F, -1.5F},
+            {-0.5F, -1.5F}, {-1.5F, -1.5F}, {-2.5F, -1.5F}, {-3.5F, -1.5F},
+        }};
+        std::vector<Lead> leads;
+        leads.reserve(pins.size());
+        for (std::size_t i = 0; i < pins.size(); ++i) {
+            leads.push_back(lead(pins[i], offsets[i].first, offsets[i].second));
+        }
+        return leads;
+    }
     if (part.kind == "button") {
-        return {lead(Pin::A, -1, -1), lead(Pin::B, 1, -1)};
+        return {lead(Pin::A, -1, 1), lead(Pin::B, 1, 1),
+                lead(Pin::B, 1, -1), lead(Pin::A, -1, -1)};
     }
     if (part.kind == "pet_button") {
         return {lead(Pin::A, -1, 0), lead(Pin::B, 1, 0)};
+    }
+    if (part.kind == "header" && !part.fixed) {
+        return {lead(Pin::A, -1, 0, part.id + "-pin0"),
+                lead(Pin::A, 0, 0, part.id + "-pin1"),
+                lead(Pin::A, 1, 0, part.id + "-pin2")};
     }
     if (part.kind == "pot") {
         return {lead(Pin::A, -1, 0), lead(Pin::Wiper, 0, 0),
@@ -100,28 +308,28 @@ std::vector<Lead> leadsFor(const Part& part) {
                 lead(Pin::FeedbackCv, 0, -3), lead(Pin::Out, 1, -3)};
     }
     if (part.kind == "oled") {
-        return {lead(Pin::A, -3.5F, -4.5F, part.id + "-pin0"),
-                lead(Pin::A, -2.5F, -4.5F, part.id + "-pin1"),
+        return {lead(Pin::Scl, -3.5F, -4.5F),
+                lead(Pin::Sda, -2.5F, -4.5F),
                 lead(Pin::Sck, -1.5F, -4.5F), lead(Pin::Mosi, -0.5F, -4.5F),
                 lead(Pin::Cs, 0.5F, -4.5F),
                 lead(Pin::A, 1.5F, -4.5F, part.id + "-pin5"),
                 lead(Pin::A, 2.5F, -4.5F, part.id + "-pin6")};
     }
     if (part.kind == "terminal_display") {
-        return {lead(Pin::A, -3.5F, -2.5F, part.id + "-pin0"),
-                lead(Pin::A, -2.5F, -2.5F, part.id + "-pin1"),
-                lead(Pin::Sck, -1.5F, -2.5F), lead(Pin::Mosi, -0.5F, -2.5F),
+        return {lead(Pin::D1, -3.5F, -2.5F),
+                lead(Pin::D2, -2.5F, -2.5F),
+                lead(Pin::Sck, -1.5F, -2.5F),
+                lead(Pin::Mosi, -0.5F, -2.5F),
                 lead(Pin::Cs, 0.5F, -2.5F),
-                lead(Pin::A, 1.5F, -2.5F, part.id + "-pin5"),
-                lead(Pin::A, 2.5F, -2.5F, part.id + "-pin6")};
+                lead(Pin::D3, 1.5F, -2.5F),
+                lead(Pin::Dc, 2.5F, -2.5F)};
     }
     if (part.kind == "tft") {
-        return {lead(Pin::A, -3.0F, -3.5F, part.id + "-pin0"),
-                lead(Pin::A, -2.0F, -3.5F, part.id + "-pin1"),
+        return {lead(Pin::D1, -3.0F, -3.5F),
+                lead(Pin::D2, -2.0F, -3.5F),
                 lead(Pin::Sck, -1.0F, -3.5F), lead(Pin::Mosi, 0.0F, -3.5F),
-                lead(Pin::Cs, 1.0F, -3.5F),
-                lead(Pin::A, 2.0F, -3.5F, part.id + "-pin5"),
-                lead(Pin::A, 3.0F, -3.5F, part.id + "-pin6")};
+                lead(Pin::Cs, 1.0F, -3.5F), lead(Pin::D3, 2.0F, -3.5F),
+                lead(Pin::Dc, 3.0F, -3.5F)};
     }
     if (part.kind == "keyboard") {
         std::vector<Lead> leads;
@@ -152,6 +360,17 @@ std::vector<Lead> leadsFor(const Part& part) {
     if (part.kind == "rf_port") {
         return {lead(Pin::A, 0, 0, part.id + "-pin0")};
     }
+    if (part.kind == "ether_sense") {
+        return {lead(Pin::A, 0, 0)};
+    }
+    if (part.kind == "host_audio_out") {
+        return {lead(Pin::A, 0, 0, part.id + "-pin0")};
+    }
+    if (part.kind == "header_female") {
+        return {lead(Pin::A, -1, 0, part.id + "-pin0"),
+                lead(Pin::A, 0, 0, part.id + "-pin1"),
+                lead(Pin::A, 1, 0, part.id + "-pin2")};
+    }
     if (part.kind == "RF-TRX1") {
         constexpr std::array<std::pair<float, float>, 8> offsets = {{
             {-1, 1}, {0, 1}, {1, 1}, {1, 0},
@@ -174,9 +393,8 @@ std::vector<Lead> leadsFor(const Part& part) {
                 lead(Pin::A, 1, 0, part.id + "-pin1")};
     }
     if (part.kind == "chrono_cell") {
-        return {lead(Pin::A, -1, 0, part.id + "-pin0"),
-                lead(Pin::A, 0, 0, part.id + "-pin1"),
-                lead(Pin::A, 1, 0, part.id + "-pin2")};
+        return {lead(Pin::Scl, -1, 0), lead(Pin::Sda, 0, 0),
+                lead(Pin::Gnd, 1, 0)};
     }
     if (part.kind == "host_uart") {
         return {lead(Pin::Tx, -0.5F, -0.5F),
@@ -186,6 +404,119 @@ std::vector<Lead> leadsFor(const Part& part) {
         return {lead(Pin::A, 0, 0)};
     }
     return {};
+}
+
+std::string_view assetPinName(std::string_view kind, std::size_t index) noexcept {
+    constexpr std::array<std::string_view, 16> genericPins = {
+        "pin_0", "pin_1", "pin_2", "pin_3", "pin_4", "pin_5", "pin_6",
+        "pin_7", "pin_8", "pin_9", "pin_10", "pin_11", "pin_12", "pin_13",
+        "pin_14", "pin_15"};
+    constexpr std::array<std::string_view, 2> ab = {"A", "B"};
+    constexpr std::array<std::string_view, 2> ak = {"A", "K"};
+    constexpr std::array<std::string_view, 3> pot = {"A", "Wiper", "B"};
+    constexpr std::array<std::string_view, 3> abc = {"A", "Common", "B"};
+    constexpr std::array<std::string_view, 3> gate = {"A", "B", "Y"};
+    constexpr std::array<std::string_view, 3> regulator = {"GND", "5V", "3V3"};
+    constexpr std::array<std::string_view, 4> rgb = {"R", "K", "G", "B"};
+    constexpr std::array<std::string_view, 4> echo = {
+        "IN", "DELAY_CV", "FEEDBACK_CV", "OUT"};
+    constexpr std::array<std::string_view, 6> slot = {
+        "Present", "Vcc", "Contact2", "Contact3", "Contact4", "Contact5"};
+    constexpr std::array<std::string_view, 7> oled = {
+        "SCL", "SDA", "SCK", "MOSI", "CS", "pin_5", "pin_6"};
+    constexpr std::array<std::string_view, 7> panel = {
+        "D1", "D2", "SCK", "D0", "CS", "D3", "DC"};
+    constexpr std::array<std::string_view, 14> keyboard = {
+        "COL0", "COL1", "COL2", "COL3", "COL4", "COL5", "COL6", "COL7",
+        "COL8", "COL9", "ROW0", "ROW1", "ROW2", "ROW3"};
+    constexpr std::array<std::string_view, 16> shift595 = {
+        "QB", "QC", "QD", "QE", "QF", "QG", "QH", "GND", "QH'", "/SRCLR",
+        "SRCLK", "RCLK", "/OE", "SER", "QA", "VCC"};
+    if ((kind == "resistor" || kind.starts_with("resistor_") ||
+         kind == "toggle") && index < ab.size()) {
+        return ab[index];
+    }
+    if ((kind == "led" || kind == "pet_button") && index < ab.size()) {
+        return ab[index];
+    }
+    if ((kind == "led_green" || kind == "led_amber" ||
+         kind == "led_cyan" || kind == "led_white" || kind == "diode") &&
+        index < ak.size()) {
+        return ak[index];
+    }
+    if (kind == "led_rgb" && index < rgb.size()) return rgb[index];
+    if (kind == "capacitor" && index < 2) {
+        return index == 0 ? "+" : "-";
+    }
+    if (kind == "pot" && index < pot.size()) return pot[index];
+    if (kind == "encoder" && index < abc.size()) return abc[index];
+    if (kind == "regulator" && index < regulator.size()) return regulator[index];
+    if (kind == "gate_not" && index < 2) {
+        return index == 0 ? "A" : "Y";
+    }
+    if ((kind == "gate_and" || kind == "gate_or" || kind == "gate_xor" ||
+         kind == "gate_nand" || kind == "gate_nor") &&
+        index < gate.size()) {
+        return gate[index];
+    }
+    if (kind == "74HC595" && index < shift595.size()) return shift595[index];
+    if (kind == "echo_crystal" && index < echo.size()) return echo[index];
+    if (kind == "card_slot" && index < slot.size()) return slot[index];
+    if (kind == "oled" && index < oled.size()) return oled[index];
+    if ((kind == "terminal_display" || kind == "tft") && index < panel.size()) {
+        return panel[index];
+    }
+    if (kind == "keyboard" && index < keyboard.size()) return keyboard[index];
+    if (kind == "ether_sense") return "A";
+    if (kind == "host_audio_out") return "IN";
+    if (kind == "host_uart") return index == 0 ? "Tx" : "Rx";
+    if (kind == "chrono_cell") {
+        constexpr std::array<std::string_view, 3> pins = {"SCL", "SDA", "GND"};
+        if (index < pins.size()) return pins[index];
+    }
+    if (kind == "header_female" && index < 3) {
+        constexpr std::array<std::string_view, 3> pins = {"1", "2", "3"};
+        return pins[index];
+    }
+    return index < genericPins.size() ? genericPins[index] : std::string_view{};
+}
+
+bool resistorKind(std::string_view kind) noexcept {
+    return kind == "resistor" || kind == "resistor_1k" ||
+           kind == "resistor_4k7" || kind == "resistor_10k" ||
+           kind == "resistor_100k";
+}
+
+float defaultResistance(std::string_view kind) noexcept {
+    if (kind == "resistor_1k") return 1'000.0F;
+    if (kind == "resistor_4k7") return 4'700.0F;
+    if (kind == "resistor_10k") return 10'000.0F;
+    if (kind == "resistor_100k") return 100'000.0F;
+    return 220.0F;
+}
+
+bool monochromeLedKind(std::string_view kind) noexcept {
+    return kind == "led" || kind == "led_green" || kind == "led_amber" ||
+           kind == "led_cyan" || kind == "led_white";
+}
+
+float ledForwardVoltage(std::string_view kind) noexcept {
+    if (kind == "led_green") return 2.1F;
+    if (kind == "led_amber") return 2.1F;
+    if (kind == "led_cyan") return 3.0F;
+    if (kind == "led_white") return 3.1F;
+    return 2.0F;
+}
+
+std::optional<parts::LogicGate> logicGateForKind(
+    std::string_view kind) noexcept {
+    if (kind == "gate_and") return parts::LogicGate::And;
+    if (kind == "gate_or") return parts::LogicGate::Or;
+    if (kind == "gate_xor") return parts::LogicGate::Xor;
+    if (kind == "gate_nand") return parts::LogicGate::Nand;
+    if (kind == "gate_nor") return parts::LogicGate::Nor;
+    if (kind == "gate_not") return parts::LogicGate::Not;
+    return std::nullopt;
 }
 
 Part makePart(std::string id, std::string kind, std::string board, Vec3 positionMeters,
@@ -222,6 +553,24 @@ std::vector<Pad> dsp1PinPositions(std::string_view board, int frontRow, int back
     }
     for (int x = 18; x >= 1; --x) {
         positions.push_back({std::string(board), x, backRow});
+    }
+    return positions;
+}
+
+std::vector<Pad> soc1PinPositions(std::string_view board) {
+    std::vector<Pad> positions;
+    positions.reserve(52);
+    for (int x = 0; x < 13; ++x) {
+        positions.push_back({std::string(board), x, 13});
+    }
+    for (int z = 13; z >= 1; --z) {
+        positions.push_back({std::string(board), 13, z});
+    }
+    for (int x = 13; x >= 1; --x) {
+        positions.push_back({std::string(board), x, 0});
+    }
+    for (int z = 0; z <= 12; ++z) {
+        positions.push_back({std::string(board), 0, z});
     }
     return positions;
 }
@@ -270,7 +619,39 @@ std::array<Pin, 36> dsp1Pins() {
     return pins;
 }
 
+std::array<Pin, 52> soc1Pins() {
+    std::array<Pin, 52> pins{};
+    for (unsigned i = 0; i < 48; ++i) {
+        pins[i] = i < 32
+                      ? static_cast<Pin>(static_cast<unsigned>(Pin::Gpio0) + i)
+                      : static_cast<Pin>(
+                            static_cast<unsigned>(Pin::Gpio32) + i - 32U);
+    }
+    pins[48] = Pin::Uart0Tx;
+    pins[49] = Pin::Uart0Rx;
+    pins[50] = Pin::Uart1Tx;
+    pins[51] = Pin::Uart1Rx;
+    return pins;
+}
+
 }  // namespace
+
+bool validChannelName(std::string_view channelName) noexcept {
+    if (channelName.empty()) {
+        return false;
+    }
+    std::size_t offset = 0;
+    bool hasNonWhitespace = false;
+    while (offset < channelName.size()) {
+        std::uint32_t codePoint = 0;
+        if (!nextCodePoint(channelName, offset, codePoint) ||
+            controlCodePoint(codePoint)) {
+            return false;
+        }
+        hasNonWhitespace = hasNonWhitespace || !whitespaceCodePoint(codePoint);
+    }
+    return hasNonWhitespace;
+}
 
 Vec3 gridToBoardMeters(const Board& board, float x, float z, float y) noexcept {
     return {(x - (static_cast<float>(board.gridWidth) - 1.0F) * 0.5F) *
@@ -313,6 +694,13 @@ struct Circuit::Impl final {
         return it == state.parts.end() ? nullptr : &*it;
     }
 
+    Vec3 partPosition(const Part& part) const noexcept {
+        const Board* board = findBoard(part.board);
+        return board ? transformPoint(board->transform,
+                                      part.transform.positionMeters)
+                     : Vec3{};
+    }
+
     Vec3 radioPosition(const Part& radio) const noexcept {
         const Board* board = findBoard(radio.board);
         if (!board) {
@@ -339,11 +727,17 @@ struct Circuit::Impl final {
 
     void updateRfPositions(std::string_view boardId) {
         for (const Part& part : state.parts) {
-            if (part.board != boardId || part.kind != "RF-TRX1") {
+            if (part.board != boardId) {
                 continue;
             }
-            const Vec3 position = radioPosition(part);
-            desk.setRfPosition(part.id, {position.x, position.y, position.z});
+            if (part.kind == "RF-TRX1") {
+                const Vec3 position = radioPosition(part);
+                desk.setRfPosition(part.id, {position.x, position.y, position.z});
+            } else if (part.kind == "ether_sense") {
+                const Vec3 position = partPosition(part);
+                desk.setEtherSensePosition(
+                    part.id, {position.x, position.y, position.z});
+            }
         }
     }
 
@@ -354,11 +748,18 @@ struct Circuit::Impl final {
     }
 
     bool addBoard(Board board) {
+        const bool ramSizeValid =
+            board.ramBytes == 0 ||
+            (board.chip == Chip::SOC1 && board.ramBytes >= 4U * kMiB &&
+             board.ramBytes <= 16U * kMiB);
         if (board.id.empty() || findBoard(board.id) || board.gridWidth <= 0 ||
-            board.gridHeight <= 0 || !std::isfinite(board.pitchMeters) ||
+            board.gridHeight <= 0 || !supportedSubstrate(board) ||
+            !ramSizeValid ||
+            !std::isfinite(board.pitchMeters) ||
             std::abs(board.pitchMeters - kPadPitchMeters) > 1e-7F ||
             !finite(board.transform) ||
-            !finite(board.shellTransform)) {
+            !finite(board.shellTransform) ||
+            (!board.shellAsset.empty() && !shellFitsBoard(board, board.shellAsset))) {
             return false;
         }
         try {
@@ -367,7 +768,7 @@ struct Circuit::Impl final {
                 return false;
             }
         } catch (const std::out_of_range&) {
-            desk.addBoard(board.id, board.chip);
+            desk.addBoard(board.id, board.chip, board.ramBytes);
         }
         desk.setPowered(board.id, board.powered);
         state.boards.push_back(std::move(board));
@@ -618,6 +1019,7 @@ struct Circuit::Impl final {
         }
         const float cs = std::cos(yaw);
         const float sn = std::sin(yaw);
+        const bool mcuPackage = !part.fixed && chipPackage(part.kind).has_value();
         std::vector<std::pair<Pad, PinRef>> pending;
         pending.reserve(leads.size());
         for (const Lead& item : leads) {
@@ -632,11 +1034,17 @@ struct Circuit::Impl final {
             if (!validPad(pad)) {
                 return false;
             }
-            PinRef pin{item.device, item.pin};
+            PinRef pin = item.boardSignal
+                             ? PinRef{part.board, item.pin}
+                             : PinRef{item.device, item.pin};
             const auto existing = padIndex.find(pad);
             if (existing != padIndex.end()) {
                 for (const auto index : existing->second) {
                     const auto& binding = state.padBindings[index];
+                    if (mcuPackage &&
+                        (binding.ownerId != board->id || binding.pin != pin)) {
+                        return false;
+                    }
                     if (findPart(binding.ownerId) && binding.ownerId != part.id &&
                         binding.pin != pin) {
                         return false;
@@ -660,19 +1068,51 @@ struct Circuit::Impl final {
         std::vector<std::string> owned;
         bool createdRadio = false;
         try {
-            if (part.kind == "resistor") {
+            if (resistorKind(part.kind)) {
                 desk.addResistor(part.id, part.resistanceOhms);
                 owned.push_back(part.id);
-            } else if (part.kind == "led") {
-                desk.addLed(part.id);
+            } else if (monochromeLedKind(part.kind)) {
+                desk.addLed(part.id, ledForwardVoltage(part.kind));
+                owned.push_back(part.id);
+            } else if (part.kind == "led_rgb") {
+                desk.addRgbLed(part.id);
+                owned.push_back(part.id);
+            } else if (part.kind == "capacitor") {
+                desk.addCapacitor(part.id, part.capacitanceFarads);
+                owned.push_back(part.id);
+            } else if (part.kind == "diode") {
+                desk.addDiode(part.id);
                 owned.push_back(part.id);
             } else if (part.kind == "button" || part.kind == "pet_button") {
                 desk.addButton(part.id);
                 owned.push_back(part.id);
+            } else if (part.kind == "toggle") {
+                desk.addToggle(part.id);
+                desk.setToggle(part.id, part.normalizedValue >= 0.5F);
+                owned.push_back(part.id);
+            } else if (part.kind == "regulator") {
+                desk.addRegulator(part.id);
+                desk.setRegulatorEnabled(part.id,
+                                         part.normalizedValue >= 0.5F);
+                owned.push_back(part.id);
+            } else if (part.kind == "encoder") {
+                desk.addQuadratureEncoder(part.id);
+                const int detents = static_cast<int>(
+                    std::lround(part.normalizedValue * 20.0F)) % 20;
+                if (detents != 0) {
+                    desk.rotateEncoder(part.id, detents);
+                }
+                owned.push_back(part.id);
+            } else if (const auto gate = logicGateForKind(part.kind)) {
+                desk.addLogicGate(part.id, *gate);
+                owned.push_back(part.id);
+            } else if (part.kind == "74HC595") {
+                desk.addShiftRegister595(part.id);
+                owned.push_back(part.id);
             } else if (part.kind == "oled") {
                 desk.addOled(part.id);
                 owned.push_back(part.id);
-                for (unsigned i : {0U, 1U, 5U, 6U}) {
+                for (unsigned i : {5U, 6U}) {
                     const std::string terminal = part.id + "-pin" + std::to_string(i);
                     desk.addPad(terminal, part.board);
                     owned.push_back(terminal);
@@ -680,19 +1120,9 @@ struct Circuit::Impl final {
             } else if (part.kind == "terminal_display") {
                 desk.addPanel(part.id, 320, 240);
                 owned.push_back(part.id);
-                for (unsigned i : {0U, 1U, 5U, 6U}) {
-                    const std::string terminal = part.id + "-pin" + std::to_string(i);
-                    desk.addPad(terminal, part.board);
-                    owned.push_back(terminal);
-                }
             } else if (part.kind == "tft") {
                 desk.addPanel(part.id, 160, 128);
                 owned.push_back(part.id);
-                for (unsigned i : {0U, 1U, 5U, 6U}) {
-                    const std::string terminal = part.id + "-pin" + std::to_string(i);
-                    desk.addPad(terminal, part.board);
-                    owned.push_back(terminal);
-                }
             } else if (part.kind == "keyboard") {
                 desk.addKeyboardMatrix(part.id);
                 owned.push_back(part.id);
@@ -713,6 +1143,11 @@ struct Circuit::Impl final {
                     desk.addPad(terminal, part.board);
                     owned.push_back(terminal);
                 }
+            } else if (part.kind == "ether_sense") {
+                const Vec3 position = partPosition(part);
+                desk.addEtherSense(part.id,
+                                   {position.x, position.y, position.z});
+                owned.push_back(part.id);
             } else if (part.kind == "pot") {
                 desk.addPotentiometer(part.id, part.resistanceOhms);
                 desk.setPotentiometer(part.id, part.normalizedValue);
@@ -725,18 +1160,27 @@ struct Circuit::Impl final {
                                    part.chronoUnixEpochSeconds);
                 desk.attachChronoCell(part.board, part.id);
                 owned.push_back(part.id);
-                for (unsigned i = 0; i < 3; ++i) {
-                    const std::string terminal = part.id + "-pin" + std::to_string(i);
-                    desk.addPad(terminal, part.board);
-                    owned.push_back(terminal);
-                }
-            } else if (part.kind == "speaker" || part.kind == "piezo") {
-                for (unsigned i = 0; i < 2; ++i) {
+            } else if (part.kind == "speaker" || part.kind == "piezo" ||
+                       part.kind == "host_audio_out") {
+                const unsigned leadCount = part.kind == "host_audio_out" ? 1U : 2U;
+                for (unsigned i = 0; i < leadCount; ++i) {
                     const std::string terminal = part.id + "-pin" + std::to_string(i);
                     desk.addPad(terminal, part.board);
                     owned.push_back(terminal);
                 }
                 audioPins[part.id] = {part.id + "-pin0", Pin::A};
+            } else if (part.kind == "header_female") {
+                for (unsigned i = 0; i < 3; ++i) {
+                    const std::string terminal = part.id + "-pin" + std::to_string(i);
+                    desk.addPad(terminal, part.board);
+                    owned.push_back(terminal);
+                }
+            } else if (part.kind == "header" && !part.fixed) {
+                for (unsigned i = 0; i < 3; ++i) {
+                    const std::string terminal = part.id + "-pin" + std::to_string(i);
+                    desk.addPad(terminal, part.board);
+                    owned.push_back(terminal);
+                }
             } else if (part.kind == "host_uart") {
                 desk.addUartBridge(part.id, part.baudHz);
                 owned.push_back(part.id);
@@ -773,14 +1217,37 @@ struct Circuit::Impl final {
             part.normalizedValue > 1.0F || part.baudHz == 0) {
             return false;
         }
-        if (part.kind == "resistor" && part.resistanceOhms == 0.0F) {
-            part.resistanceOhms = 220.0F;
+        if (const auto requiredChip = chipPackage(part.kind)) {
+            const Board* board = findBoard(part.board);
+            if (!board || board->chip != *requiredChip ||
+                std::any_of(state.parts.begin(), state.parts.end(),
+                            [&](const Part& existing) {
+                                return existing.board == part.board &&
+                                       chipPackage(existing.kind).has_value();
+                            })) {
+                return false;
+            }
+        }
+        if ((part.kind == "entangled_pin" && !validChannelName(part.channelId)) ||
+            (part.kind != "entangled_pin" && !part.channelId.empty())) {
+            return false;
+        }
+        if (resistorKind(part.kind) && part.resistanceOhms == 0.0F) {
+            part.resistanceOhms = defaultResistance(part.kind);
         } else if (part.kind == "pot" && part.resistanceOhms == 0.0F) {
             part.resistanceOhms = 10'000.0F;
         }
-        if ((part.kind == "resistor" || part.kind == "pot") &&
+        if ((resistorKind(part.kind) || part.kind == "pot") &&
             (!std::isfinite(part.resistanceOhms) || part.resistanceOhms <= 0.0F)) {
             return false;
+        }
+        if (part.kind == "capacitor" &&
+            (!std::isfinite(part.capacitanceFarads) ||
+             part.capacitanceFarads <= 0.0)) {
+            return false;
+        }
+        if (part.kind == "encoder" && part.normalizedValue >= 1.0F) {
+            part.normalizedValue = 0.0F;
         }
         if (!createDeskDevices(part)) {
             return false;
@@ -820,10 +1287,21 @@ struct Circuit::Impl final {
         return result;
     }
 
+    bool ownsPad(std::string_view id, const std::optional<Pad>& pad) const {
+        return pad && std::any_of(
+                          state.padBindings.begin(), state.padBindings.end(),
+                          [&](const PadBinding& binding) {
+                              return binding.ownerId == id && binding.pad == *pad;
+                          });
+    }
+
     bool hasPartConnections(std::string_view id) const {
         const auto owned = deskIdsByPart.find(std::string(id));
         for (const Connection& connection : state.connections) {
             if (connection.a.pin.device == id || connection.b.pin.device == id) {
+                return true;
+            }
+            if (ownsPad(id, connection.a.pad) || ownsPad(id, connection.b.pad)) {
                 return true;
             }
             if (owned != deskIdsByPart.end() &&
@@ -850,8 +1328,11 @@ struct Circuit::Impl final {
             return pin.device == id ||
                    std::find(owned.begin(), owned.end(), pin.device) != owned.end();
         };
+        const auto belongsEndpoint = [&](const Endpoint& endpoint) {
+            return belongs(endpoint.pin) || ownsPad(id, endpoint.pad);
+        };
         for (auto it = state.connections.begin(); it != state.connections.end();) {
-            if (!belongs(it->a.pin) && !belongs(it->b.pin)) {
+            if (!belongsEndpoint(it->a) && !belongsEndpoint(it->b)) {
                 ++it;
                 continue;
             }
@@ -979,6 +1460,32 @@ struct Circuit::Impl final {
             if (!bind(positions[i], {std::string(boardId), pins[i]},
                       std::string(boardId))) {
                 throw std::logic_error("failed to register DSP1 pin");
+            }
+        }
+    }
+
+    void registerSoc1Pins(std::string_view boardId, float centerX,
+                          float centerZ) {
+        const Board* board = findBoard(boardId);
+        if (!board || board->chip != Chip::SOC1 ||
+            !std::isfinite(centerX) || !std::isfinite(centerZ)) {
+            throw std::invalid_argument("SOC1 physical pins require an SOC1 board");
+        }
+        const auto positions = soc1PinPositions(boardId);
+        const auto pins = soc1Pins();
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            const float x = centerX +
+                            static_cast<float>(positions[i].x) - 6.5F;
+            const float z = centerZ +
+                            static_cast<float>(positions[i].z) - 6.5F;
+            const long gridX = std::lround(x);
+            const long gridZ = std::lround(z);
+            if (std::abs(x - static_cast<float>(gridX)) > 1e-5F ||
+                std::abs(z - static_cast<float>(gridZ)) > 1e-5F ||
+                !bind({std::string(boardId), static_cast<int>(gridX),
+                       static_cast<int>(gridZ)},
+                      {std::string(boardId), pins[i]}, std::string(boardId))) {
+                throw std::logic_error("failed to register SOC1 physical pin");
             }
         }
     }
@@ -1324,6 +1831,39 @@ void Circuit::bindDsp1PhysicalPins(std::string_view board, int frontRow,
     impl_->registerDsp1Pins(board, frontRow, backRow);
 }
 
+void Circuit::bindSoc1PhysicalPins(std::string_view board, float centerX,
+                                  float centerZ) {
+    impl_->registerSoc1Pins(board, centerX, centerZ);
+}
+
+std::vector<std::string_view> Circuit::compatibleShells(
+    std::string_view boardId) const {
+    const Board* board = impl_->findBoard(boardId);
+    if (!board) {
+        return {};
+    }
+    std::vector<std::string_view> result{""};
+    if (board->substrateAsset == "perfboard" && board->gridWidth == 20 &&
+        board->gridHeight == 14) {
+        result.insert(result.end(), kShellAssets.begin(), kShellAssets.end());
+    }
+    return result;
+}
+
+bool Circuit::setBoardShell(std::string_view boardId,
+                            std::string_view shellAsset) {
+    Board* board = impl_->findBoard(boardId);
+    if (!board || board->shellAsset == shellAsset) {
+        return false;
+    }
+    const auto options = compatibleShells(boardId);
+    if (std::find(options.begin(), options.end(), shellAsset) == options.end()) {
+        return false;
+    }
+    board->shellAsset = shellAsset;
+    return true;
+}
+
 bool Circuit::setBoardTransform(std::string_view board, Transform transform) {
     Board* target = impl_->findBoard(board);
     if (!target || !finite(transform)) {
@@ -1344,27 +1884,37 @@ bool Circuit::bindPad(Pad pad, PinRef pin, std::string ownerId) {
 
 std::optional<std::string> Circuit::place(std::string_view kind,
                                           std::string_view board,
-                                          Transform transform) {
-    if (!impl_->findBoard(board) || kind.empty() || !finite(transform)) {
+                                          Transform transform,
+                                          std::string channelId) {
+    if (!impl_->findBoard(board) || kind.empty() || !finite(transform) ||
+        (kind == "entangled_pin" && !validChannelName(channelId)) ||
+        (kind != "entangled_pin" && !channelId.empty())) {
         return std::nullopt;
     }
     std::string id;
+    std::uint64_t nextPartId = impl_->state.nextPartId;
     do {
-        id = std::string(kind) + "-" + std::to_string(impl_->state.nextPartId++);
+        id = std::string(kind) + "-" + std::to_string(nextPartId++);
     } while (impl_->findPart(id));
     Part part;
     part.id = id;
     part.kind = std::string(kind);
     part.board = std::string(board);
     part.transform = transform;
+    part.channelId = std::move(channelId);
     if (part.kind == "pot") {
         part.resistanceOhms = 10'000.0F;
-    } else if (part.kind == "resistor") {
-        part.resistanceOhms = 220.0F;
+    } else if (resistorKind(part.kind)) {
+        part.resistanceOhms = defaultResistance(part.kind);
+    }
+    if (part.kind == "toggle" || part.kind == "regulator" ||
+        part.kind == "encoder") {
+        part.normalizedValue = 0.0F;
     }
     if (!addPart(std::move(part))) {
         return std::nullopt;
     }
+    impl_->state.nextPartId = nextPartId;
     return id;
 }
 
@@ -1398,12 +1948,78 @@ bool Circuit::removePart(std::string_view id) {
 
 bool Circuit::setPartValue(std::string_view id, float normalizedValue) {
     Part* part = impl_->findPart(id);
-    if (!part || part->kind != "pot" || !std::isfinite(normalizedValue) ||
-        normalizedValue < 0.0F || normalizedValue > 1.0F) {
+    if (!part || !std::isfinite(normalizedValue) || normalizedValue < 0.0F ||
+        normalizedValue > 1.0F) {
         return false;
     }
-    impl_->desk.setPotentiometer(id, normalizedValue);
-    part->normalizedValue = normalizedValue;
+    if (part->kind == "pot") {
+        impl_->desk.setPotentiometer(id, normalizedValue);
+        part->normalizedValue = normalizedValue;
+        return true;
+    }
+    if (part->kind == "toggle") {
+        const float state = normalizedValue >= 0.5F ? 1.0F : 0.0F;
+        impl_->desk.setToggle(id, state != 0.0F);
+        part->normalizedValue = state;
+        return true;
+    }
+    if (part->kind == "regulator") {
+        const float state = normalizedValue >= 0.5F ? 1.0F : 0.0F;
+        impl_->desk.setRegulatorEnabled(id, state != 0.0F);
+        part->normalizedValue = state;
+        return true;
+    }
+    if (part->kind == "encoder") {
+        const int oldDetent = static_cast<int>(
+                                  std::lround(part->normalizedValue * 20.0F)) %
+                              20;
+        const int targetDetent =
+            static_cast<int>(std::lround(normalizedValue * 20.0F)) % 20;
+        int steps = targetDetent - oldDetent;
+        if (steps > 10) steps -= 20;
+        if (steps < -10) steps += 20;
+        if (steps != 0) {
+            impl_->desk.rotateEncoder(id, steps);
+        }
+        part->normalizedValue = static_cast<float>(targetDetent) / 20.0F;
+        return true;
+    }
+    return false;
+}
+
+bool Circuit::rotateEncoder(std::string_view id, int detents) {
+    Part* part = impl_->findPart(id);
+    if (!part || part->kind != "encoder" || detents == 0) {
+        return false;
+    }
+    try {
+        impl_->desk.rotateEncoder(id, detents);
+    } catch (const std::exception&) {
+        return false;
+    }
+    const int oldDetent = static_cast<int>(
+                              std::lround(part->normalizedValue * 20.0F)) %
+                          20;
+    const int offset = detents % 20;
+    const int newDetent = (oldDetent + offset + 20) % 20;
+    part->normalizedValue = static_cast<float>(newDetent) / 20.0F;
+    return true;
+}
+
+bool Circuit::setEntangledChannel(std::string_view id,
+                                  std::string channelId) {
+    Part* part = impl_->findPart(id);
+    if (!part || part->kind != "entangled_pin" ||
+        !validChannelName(channelId) ||
+        part->channelId == channelId) {
+        return false;
+    }
+    try {
+        impl_->desk.setEntangledChannel(id, channelId);
+    } catch (const std::exception&) {
+        return false;
+    }
+    part->channelId = std::move(channelId);
     return true;
 }
 
@@ -1571,16 +2187,111 @@ std::vector<Pad> Circuit::padsForPart(std::string_view id) const {
     return impl_->padsForPart(id);
 }
 
+std::vector<PartLeadOffset> Circuit::partLeadOffsets(std::string_view kind) {
+    Part preview;
+    preview.id = "__footprint_preview__";
+    preview.kind = std::string(kind);
+    const std::vector<Lead> leads = leadsFor(preview);
+    std::vector<PartLeadOffset> result;
+    result.reserve(leads.size());
+    for (std::size_t i = 0; i < leads.size(); ++i) {
+        std::string terminalName(assetPinName(kind, i));
+        if (terminalName.empty() && chipPackage(kind)) {
+            terminalName = "pin_" + std::to_string(i);
+        }
+        std::string suffix;
+        if (leads[i].device != preview.id &&
+            leads[i].device.starts_with(preview.id)) {
+            suffix = leads[i].device.substr(preview.id.size());
+        } else if (leads[i].device != preview.id) {
+            suffix = leads[i].device;
+        }
+        result.push_back(
+            {static_cast<std::uint32_t>(i), std::move(terminalName),
+             leads[i].pin, leads[i].x, leads[i].z, std::move(suffix),
+             leads[i].boardSignal});
+    }
+    return result;
+}
+
+std::span<const PartCatalogItem> Circuit::supportedPartCatalog() noexcept {
+    static constexpr std::array<PartCatalogItem, 40> catalog = {{
+        {"led", "leds", "Red LED", "红色 LED"},
+        {"led_green", "leds", "Green LED", "绿色 LED"},
+        {"led_amber", "leds", "Amber LED", "琥珀色 LED"},
+        {"led_cyan", "leds", "Cyan LED", "青色 LED"},
+        {"led_white", "leds", "White LED", "白色 LED"},
+        {"led_rgb", "leds", "RGB LED", "RGB LED"},
+
+        {"resistor", "passives", "220 Ω resistor", "220 Ω 电阻"},
+        {"resistor_1k", "passives", "1 kΩ resistor", "1 kΩ 电阻"},
+        {"resistor_4k7", "passives", "4.7 kΩ resistor", "4.7 kΩ 电阻"},
+        {"resistor_10k", "passives", "10 kΩ resistor", "10 kΩ 电阻"},
+        {"resistor_100k", "passives", "100 kΩ resistor", "100 kΩ 电阻"},
+        {"capacitor", "passives", "Capacitor (1 µF)", "电容（1 µF）"},
+        {"diode", "passives", "Diode", "二极管"},
+
+        {"button", "controls", "Push button", "按钮"},
+        {"pet_button", "controls", "Pet button", "宠物按钮"},
+        {"toggle", "controls", "Toggle switch", "拨动开关"},
+        {"pot", "controls", "Potentiometer", "电位器"},
+        {"encoder", "controls", "Rotary encoder", "旋转编码器"},
+
+        {"gate_and", "logic", "AND gate", "与门"},
+        {"gate_or", "logic", "OR gate", "或门"},
+        {"gate_xor", "logic", "XOR gate", "异或门"},
+        {"gate_not", "logic", "NOT gate", "非门"},
+        {"gate_nand", "logic", "NAND gate", "与非门"},
+        {"gate_nor", "logic", "NOR gate", "或非门"},
+        {"74HC595", "logic", "74HC595 shift register", "74HC595 移位寄存器"},
+
+        {"header", "io", "Male header", "排针"},
+        {"header_female", "io", "Female header", "排母"},
+        {"oled", "io", "OLED display", "OLED 显示屏"},
+        {"host_uart", "io", "Host UART bridge", "主机 UART 桥接"},
+        {"speaker", "io", "Speaker", "扬声器"},
+        {"piezo", "io", "Piezo", "压电蜂鸣器"},
+        {"host_audio_out", "io", "Host audio out", "主机音频输出"},
+        {"ether_sense", "io", "Ether sense", "电波感应器"},
+        {"chrono_cell", "io", "Chrono cell", "时钟模块"},
+        {"regulator", "io", "3.3/5 V regulator", "3.3/5 V 稳压模块"},
+
+        {"echo_crystal", "fantasy", "Echo crystal", "回声晶体"},
+        {"entangled_pin", "fantasy", "Entangled pin", "纠缠引脚"},
+
+        {"BL-M0", "mcu", "BL-M0 package", "BL-M0 封装"},
+        {"BL-DSP1", "mcu", "BL-DSP1 package", "BL-DSP1 封装"},
+        {"BL-SOC1", "mcu", "BL-SOC1 package", "BL-SOC1 封装"},
+    }};
+    return catalog;
+}
+
 BoardSnapshot Circuit::board(std::string_view id) const {
     return impl_->desk.board(id);
 }
 
 std::optional<LedSnapshot> Circuit::led(std::string_view id) const {
     const Part* part = impl_->findPart(id);
-    if (!part || part->kind != "led") {
+    if (!part || !monochromeLedKind(part->kind)) {
         return std::nullopt;
     }
     return impl_->desk.led(id);
+}
+
+std::optional<RgbLedSnapshot> Circuit::rgbLed(std::string_view id) const {
+    const Part* part = impl_->findPart(id);
+    if (!part || part->kind != "led_rgb") {
+        return std::nullopt;
+    }
+    return impl_->desk.rgbLed(id);
+}
+
+std::optional<RegulatorSnapshot> Circuit::regulator(std::string_view id) const {
+    const Part* part = impl_->findPart(id);
+    if (!part || part->kind != "regulator") {
+        return std::nullopt;
+    }
+    return impl_->desk.regulator(id);
 }
 
 std::optional<OledSnapshot> Circuit::oled(std::string_view id) const {
@@ -1589,6 +2300,15 @@ std::optional<OledSnapshot> Circuit::oled(std::string_view id) const {
         return std::nullopt;
     }
     return impl_->desk.oled(id);
+}
+
+std::optional<EtherSenseSnapshot> Circuit::etherSense(
+    std::string_view id) const {
+    const Part* part = impl_->findPart(id);
+    if (!part || part->kind != "ether_sense") {
+        return std::nullopt;
+    }
+    return impl_->desk.etherSense(id);
 }
 
 std::optional<ButtonSnapshot> Circuit::button(std::string_view id) const {
@@ -1639,10 +2359,13 @@ std::optional<Vec3> Circuit::audioPositionMeters(std::string_view partId) const 
     const Part* part = impl_->findPart(partId);
     const Board* board = part ? impl_->findBoard(part->board) : nullptr;
     if (!part || !board ||
-        (part->kind != "speaker" && part->kind != "piezo")) {
+        (part->kind != "speaker" && part->kind != "piezo" &&
+         part->kind != "host_audio_out")) {
         return std::nullopt;
     }
-    const float soundHeight = part->kind == "speaker" ? 0.118F : 0.1174F;
+    const float soundHeight = part->kind == "speaker"   ? 0.118F
+                              : part->kind == "piezo" ? 0.1174F
+                                                     : 0.146F;
     Vec3 local = transformPoint(part->transform,
                                 {0.0F, soundHeight * kWyrmUnitMeters, 0.0F});
     return transformPoint(board->transform, local);

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +26,14 @@ using glm::vec3;
 
 constexpr vec3 up{0, 1, 0};
 
+vec3 lensColor(std::string_view kind) {
+    if (kind == "led_green") return {.015f, 1, .09f};
+    if (kind == "led_amber") return {1, .32f, .006f};
+    if (kind == "led_cyan") return {.006f, .65f, 1};
+    if (kind == "led_white") return {1, .98f, .9f};
+    return {1, .014f, .002f};
+}
+
 mat4 anchor(const wyrm::assets::ModelData& model, const char* name) {
     const auto it = std::ranges::find(model.nodes, name, &wyrm::assets::ModelNode::name);
     if (it == model.nodes.end()) throw std::runtime_error(model.source.string() + ": missing " + name);
@@ -37,6 +46,20 @@ const sim::Board& substrate(const ViewState& state, const std::string& id) {
     const auto it = std::ranges::find(boards, id, &sim::Board::id);
     if (it == boards.end()) throw std::runtime_error("unknown board: " + id);
     return *it;
+}
+
+void markPad(DebugDraw3D& lines, const mat4& pose, bool warning) {
+    const glm::vec4 color = warning ? glm::vec4(3, .15f, .01f, 1) : glm::vec4(.03f, 2, 3, 1);
+    // Keep the plated hole visible inside a pair of fine concentric outlines.
+    for (float radius : {.009f, .011f}) {
+        vec3 previous = pose * glm::vec4(radius, .002f, 0, 1);
+        for (int i = 1; i <= 24; ++i) {
+            const float t = i * glm::two_pi<float>() / 24;
+            const vec3 next = pose * glm::vec4(radius * std::cos(t), .002f, radius * std::sin(t), 1);
+            lines.addLine(previous, next, color, DebugLineDepth::Overlay);
+            previous = next;
+        }
+    }
 }
 
 // A 10 cm repeat, with 1 cm squares and mm graduations on the heavier lines.
@@ -208,11 +231,12 @@ struct SceneView::Impl {
     Renderer& renderer;
     wyrm::Scene scene;
     std::map<std::string, std::vector<SceneObject>> kit;
+    std::map<std::string, std::vector<vec3>> contacts;
     std::map<std::string, mat4> caseMount;
     vec3 cableOut{};
     SceneObject smoke;
     MeshHandle straight;
-    MaterialHandle glass, smokedGlass, off, indicator, flash, copper;
+    MaterialHandle glass, smokedGlass, off, flash, copper;
     std::array<MaterialHandle, 3> insulation;
     struct Screen {
         std::vector<std::uint8_t> previous;
@@ -221,11 +245,13 @@ struct SceneView::Impl {
         unsigned panelWidth = 0;
     };
     std::map<std::string, Screen> screens;
-    struct Burn {
+    struct Lamp {
+        vec3 emission{};
+        MaterialHandle material;
         std::uint64_t events = 0;
         std::uint64_t start = 0;
     };
-    std::map<std::string, Burn> burns;
+    std::map<std::string, Lamp> lamps;
 
     struct Segment {
         Cable cable{};
@@ -235,19 +261,31 @@ struct SceneView::Impl {
     std::size_t nextSegment = 0;
 
     Impl(Renderer& r, const std::filesystem::path& directory) : renderer(r) {
-        for (const char* id : {"mat", "perfboard", "m0_loom", "BL-M0", "BL-DSP1", "resistor", "led", "oled",
-                               "header", "button", "jumper", "probe", "scope_case", "solder", "iron",
-                               "pot", "speaker", "echo_crystal", "synth_case", "pet_case", "pet_button",
-                               "piezo", "chrono_cell", "entangled_pin", "terminal_display", "keyboard",
-                               "terminal_case", "tft", "radio_case", "RF-TRX1", "rf_port", "BL-SOC1",
-                               "card_slot", "motherboard_tray"}) {
-            auto model = wyrm::assets::loadGlb(directory / (std::string(id) + ".glb"));
-            if (std::string_view(id) == "mat") smoke = vapor(r, model.primitives.at(0).mesh);
-            if (std::string_view(id).ends_with("_case") || std::string_view(id).ends_with("_tray"))
+        auto load = [&](const std::string& id, bool component) {
+            auto model = wyrm::assets::loadGlb(directory / (id + ".glb"));
+            if (component) {
+                // Cache the authored terminal centers once. Preview placement
+                // and rotation then use the same transform as the model.
+                auto& pins = contacts[id];
+                const auto pose = sampleAnimation(model.skeleton, {}, 0);
+                for (std::size_t i = 0; i < model.nodes.size(); ++i)
+                    if (model.nodes[i].name.starts_with("pin_"))
+                        pins.emplace_back(pose.nodeWorldMatrices.at(i)[3]);
+            }
+            if (id == "mat") smoke = vapor(r, model.primitives.at(0).mesh);
+            if (id.ends_with("_case") || id.ends_with("_tray"))
                 caseMount[id] = glm::inverse(anchor(model, "board_mount"));
-            if (std::string_view(id) == "jumper") cableOut = vec3(anchor(model, "cable_out")[3]);
+            if (id == "jumper") cableOut = vec3(anchor(model, "cable_out")[3]);
             kit[id] = wyrm::assets::uploadModel(r, model).objects;
-        }
+        };
+        // Only the built-in catalog, assembly components and bench props are
+        // file names. Imported layouts merely select already uploaded models.
+        for (const auto& item : sim::Circuit::supportedPartCatalog()) load(std::string(item.kind), true);
+        for (auto id : {"m0_loom", "RF-TRX1", "rf_port", "card_slot", "terminal_display", "tft", "keyboard"})
+            load(id, true);
+        for (auto id : {"mat", "perfboard", "perfboard_36x24", "jumper", "probe", "solder", "iron",
+                        "scope_case", "synth_case", "pet_case", "terminal_case", "radio_case", "motherboard_tray"})
+            load(id, false);
         auto mat = r.createMaterial({.roughness = .94f, .baseColorTexture = r.createTexture(cuttingMat())});
         for (auto& part : kit.at("mat")) part.material = mat;
         glass = r.createMaterial({.baseColor = {.25f, .65f, .74f, .18f}, .roughness = .23f,
@@ -255,8 +293,6 @@ struct SceneView::Impl {
         smokedGlass = r.createMaterial({.baseColor = {.04f, .12f, .15f, .55f}, .roughness = .35f,
                                         .alphaMode = AlphaMode::Blend, .doubleSided = false});
         off = r.createMaterial({.baseColor = {.004f, .009f, .012f, 1}, .roughness = .28f});
-        indicator = r.createMaterial({.baseColor = {1, .03f, .01f, 1}, .roughness = .22f,
-                                      .emissive = {3.8f, .052f, .008f}});
         flash = r.createMaterial({.emissive = {20, 8, 1.5f}});
         copper = r.createMaterial({.baseColor = {.94f, .32f, .08f, 1}, .metallic = .8f, .roughness = .3f});
         straight = r.createMesh(sweep({{}, {1, 0, 0}, {}, {}}, true));
@@ -304,10 +340,64 @@ struct SceneView::Impl {
     }
 
     void plume(vec3 origin, float age, float size, float drift);
+    void illuminate(SceneObject& draw, Lamp& lamp, vec3 radiance);
+    float driveLed(SceneObject& draw, const daemon::PartFrame& frame, bool powered,
+                   std::uint64_t sampleIndex);
     MaterialHandle display(const daemon::PartFrame& frame, bool scope);
     void component(const ViewState& state, const sim::Part& part, bool preview);
     const wyrm::Scene& update(const ViewState& state);
 };
+
+void SceneView::Impl::illuminate(SceneObject& draw, Lamp& lamp, vec3 radiance) {
+    // Material handles are immutable. Cache only the last visible level per
+    // lens; changes smaller than one color step need no new material.
+    radiance = glm::round(radiance * 255.f) / 255.f;
+    const float strength = std::max({radiance.r, radiance.g, radiance.b});
+    if (strength <= 0) return;
+    const auto color = radiance / strength;
+    if (!lamp.material || lamp.emission != radiance) {
+        lamp.emission = radiance;
+        lamp.material = renderer.createMaterial({.baseColor = glm::vec4(color, 1), .roughness = .22f,
+                                                  .emissive = 12.8f * radiance});
+    }
+    draw.material = lamp.material;
+    scene.lighting.pointLights.push_back({vec3(draw.transform[3]), color, 17 * strength, .088f, .057f});
+}
+
+float SceneView::Impl::driveLed(SceneObject& draw, const daemon::PartFrame& frame, bool powered,
+                                std::uint64_t sampleIndex) {
+    auto& lamp = lamps[frame.id];
+    vec3 radiance{};
+    std::uint64_t events = 0;
+    if (frame.rgbLed) {
+        // The three dies share a cathode, not a fuse. Keep healthy channels
+        // visible after the one-shot flash when another die burns out.
+        const auto& rgb = *frame.rgbLed;
+        for (int i = 0; i < 3; ++i) {
+            if (rgb.faulted[i]) ++events;
+            else radiance[i] = rgb.brightness[i];
+        }
+        if (events == 3) draw.material = off;
+    } else {
+        const auto& led = *frame.led;
+        if (led.fault) draw.material = off;
+        else if (led.lit) radiance = lensColor(frame.kind) * led.brightness;
+        events = led.smoke_events;
+    }
+    if (events != lamp.events) {
+        lamp.events = events;
+        lamp.start = sampleIndex;
+    }
+    const float age = lamp.events && sampleIndex >= lamp.start
+                          ? float(sampleIndex - lamp.start) / kSampleRateHz : 1.f;
+    if (age < .09f) {
+        draw.material = flash;
+        scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {1, .39f, .08f}, 16, .18f, .115f});
+    } else if (powered) {
+        illuminate(draw, lamp, radiance);
+    }
+    return age;
+}
 
 void SceneView::Impl::plume(vec3 origin, float age, float size, float drift) {
     const float height = (.045f + age * .08f) * size;
@@ -339,57 +429,55 @@ MaterialHandle SceneView::Impl::display(const daemon::PartFrame& frame, bool sco
 }
 
 void SceneView::Impl::component(const ViewState& state, const sim::Part& part, bool preview) {
-    if (!kit.contains(part.kind)) return; // Host bridges have no physical package.
+    if (!contacts.contains(part.kind)) return;
     const auto& board = state.boards.at(part.board);
     const auto pose = board.pose * worldPose(part.transform);
     const auto live = state.parts.find(part.id);
-    const auto* frame = live == state.parts.end() ? nullptr : &live->second;
+    const auto* frame = !preview && live != state.parts.end() && live->second.kind == part.kind
+                            ? &live->second : nullptr;
+    const float setting = frame && frame->normalizedValue ? *frame->normalizedValue : part.normalizedValue;
     std::optional<vec3> smokeOrigin;
     float burnAge = 1;
     bool entangledGlow = false;
     for (auto& draw : place(part.kind, pose)) {
+        // Mechanical positions persist even while the board has no power.
+        if (draw.name == "ctrl_sw_0") {
+            const bool on = setting >= .5f;
+            if (part.kind == "regulator" && on) draw.transform[3] += pose[0] * .0244f;
+            if (part.kind == "toggle")
+                draw.transform = glm::rotate(draw.transform, glm::radians(on ? -18.f : 18.f), {0, 0, 1});
+        } else if (draw.name == "ctrl_knob_0") {
+            const float v = frame && frame->knob ? frame->knob->position : setting;
+            const float degrees = part.kind == "encoder" ? -360.f * v : (.5f - v) * 270.f;
+            draw.transform = glm::rotate(draw.transform, glm::radians(degrees), up);
+        }
         if (preview) {
             draw.material = glass;
         } else if (draw.name == "display_0") {
-            const bool scope = substrate(state, part.board).shellAsset == "scope_case";
+            const bool scope = board.assembly == "scope_case";
             draw.material = board.powered && frame ? display(*frame, scope) : off;
         } else if (frame && frame->keyboard && draw.name.starts_with("ctrl_btn_")) {
             const auto* last = draw.name.data() + draw.name.size();
             unsigned key = 0;
-            const auto parsed = std::from_chars(draw.name.data() + 9, last, key);
+            constexpr auto prefixSize = std::string_view("ctrl_btn_").size();
+            const auto parsed = std::from_chars(draw.name.data() + prefixSize, last, key);
             const auto& keys = frame->keyboard->keys;
             if (parsed.ec == std::errc{} && parsed.ptr == last && key < keys.size() && keys[key])
                 draw.transform[3] -= pose[1] * .005f;
         } else if (draw.name == "ctrl_btn_0" && frame && frame->button && frame->button->pressed) {
             draw.transform[3] -= pose[1] * .014f;
-        } else if (draw.name == "ctrl_knob_0") {
-            const float v = frame && frame->knob ? frame->knob->position : part.normalizedValue;
-            draw.transform = glm::rotate(draw.transform, glm::radians((.5f - v) * 270.f), up);
         } else if (draw.name == "led_0") {
-            // Fantasy parts carry their own emissive materials, unlike the red LED.
-            if (part.kind == "led") {
-                if (frame && frame->led && frame->led->fault == ComponentFault::Overcurrent) {
-                    draw.material = off;
-                    auto& burn = burns[part.id];
-                    if (frame->led->smoke_events > burn.events)
-                        burn = {frame->led->smoke_events, state.sampleIndex};
-                    if (burn.events && state.sampleIndex >= burn.start) {
-                        burnAge = float(state.sampleIndex - burn.start) / kSampleRateHz;
-                        const vec3 pos(draw.transform[3]);
-                        if (burnAge < .09f) {
-                            draw.material = flash;
-                            scene.lighting.pointLights.push_back({pos, {1, .39f, .08f}, 16, .18f, .115f});
-                        }
-                        if (burnAge < .99f) smokeOrigin = pos;
-                    }
-                } else if (board.powered && frame && frame->led && frame->led->lit) {
-                    draw.material = indicator;
-                    const float strength = 17.f * frame->led->brightness;
-                    scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {1, .045f, .01f},
-                                                          strength, .088f, .057f});
-                }
+            if (frame && (frame->led || frame->rgbLed)) {
+                burnAge = driveLed(draw, *frame, board.powered, state.sampleIndex);
+                if (burnAge < .99f) smokeOrigin = vec3(draw.transform[3]);
             } else if (!board.powered) {
                 draw.material = off;
+            } else if (part.kind == "ether_sense") {
+                draw.material = off;
+                if (frame && frame->etherSense) {
+                    const float level = std::clamp(frame->etherSense->voltage / 3.3f, 0.f, 1.f);
+                    illuminate(draw, lamps[part.id], vec3(.04f, 1, .88f) * level);
+                }
             } else if (frame && frame->entangledPin) {
                 const float level = std::clamp(frame->entangledPin->voltage / 3.3f, 0.f, 1.f);
                 if (level < .05f) draw.material = off;
@@ -427,15 +515,13 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
     nextSegment = 0;
 
     std::erase_if(screens, [&](const auto& screen) { return !state.parts.contains(screen.first); });
-    std::erase_if(burns, [&](const auto& entry) {
-        const auto part = state.parts.find(entry.first);
-        return part == state.parts.end() || !part->second.led || !part->second.led->fault;
-    });
+    std::erase_if(lamps, [&](const auto& lamp) { return !state.parts.contains(lamp.first); });
     place("mat", glm::scale(mat4(1), vec3(10)));
     for (const auto& board : state.layout.boards) {
         const auto& view = state.boards.at(board.id);
-        place(board.substrateAsset, view.pose);
-        if (view.caseMode == CaseMode::Off || board.shellAsset.empty()) continue;
+        if (board.substrateAsset == "perfboard" || board.substrateAsset == "perfboard_36x24")
+            place(board.substrateAsset, view.pose);
+        if (view.caseMode == CaseMode::Off || !caseMount.contains(board.shellAsset)) continue;
         const auto pose = view.pose * worldPose(board.shellTransform) * caseMount.at(board.shellAsset);
         for (auto& draw : place(board.shellAsset, pose)) {
             if (view.caseMode == CaseMode::XRay) draw.material = draw.name == "shell" ? glass : smokedGlass;
@@ -470,17 +556,21 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
         scene.lighting.pointLights.push_back({center, {1, .26f, .04f}, 8 * state.heat, .085f, .035f});
         plume(center, 1 - state.heat, 1, 0);
     }
+    std::set<std::tuple<std::string, int, int>> sockets;
     auto wireEnd = [&](const Pad& p, std::size_t i) -> vec3 {
         const auto local = padLocal(p, 0);
-        const bool header = std::ranges::any_of(state.layout.parts, [&](const sim::Part& c) {
-            if (c.board != p.board || c.kind != "header") return false;
+        const auto header = std::ranges::find_if(state.layout.parts, [&](const sim::Part& c) {
+            if (c.board != p.board || (c.kind != "header" && c.kind != "header_female")) return false;
             const vec3 relative = glm::inverse(worldPose(c.transform)) * glm::vec4(local, 1);
             return std::abs(relative.z) < .001f && std::abs(relative.x) < .026f;
         });
-        if (!header) return padPose(p, 0)[3];
-        const auto plug = padPose(p, .094f);
-        for (auto& draw : place("jumper", plug))
-            if (draw.name == "sleeve") draw.material = insulation[i % insulation.size()];
+        if (header == state.layout.parts.end()) return padPose(p, 0)[3];
+        const auto plug = padPose(p, header->kind == "header_female" ? .0883f : .094f);
+        // Several leads can branch from one physical plug (scope + UART).
+        if (sockets.emplace(p.board, p.x, p.z).second) {
+            for (auto& draw : place("jumper", plug))
+                if (draw.name == "sleeve") draw.material = insulation[i % insulation.size()];
+        }
         return glm::translate(plug, cableOut)[3];
     };
     std::size_t patch = 0, internal = 0;
@@ -492,7 +582,7 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
             solder(from);
             solder(to);
             trace(padPose(from, bottom)[3], padPose(to, bottom)[3]);
-        } else if (from.board == to.board && !substrate(state, from.board).shellAsset.empty()) {
+        } else if (from.board == to.board && caseMount.contains(state.boards.at(from.board).assembly)) {
             wire({padLocal(from, bottom), padLocal(to, bottom), {}, {}, float(internal % 3) - 1, true},
                  internal, state.boards.at(from.board).pose);
             ++internal;
@@ -537,14 +627,20 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
         } else if (state.tool == Tool::Probe && state.probe != p) {
             for (auto& draw : place("probe", tip)) draw.material = glass;
         }
-        const glm::vec4 color = state.tool == Tool::Wick ? glm::vec4(3, .2f, .02f, 1)
-                                                        : glm::vec4(.05f, 1.7f, 2.5f, 1);
-        auto rim = [&](int i) -> vec3 {
-            const float angle = i * glm::two_pi<float>() / 32;
-            return pose * glm::vec4(.012f * std::cos(angle), .002f, .012f * std::sin(angle), 1);
-        };
-        for (int i = 0; i < 32; ++i)
-            scene.debugLines.addLine(rim(i), rim(i + 1), color, DebugLineDepth::Overlay);
+        if (state.tool == Tool::Place && state.previewComponent && contacts.contains(state.previewComponent->kind)) {
+            const auto& part = *state.previewComponent;
+            const auto& board = substrate(state, part.board);
+            const auto local = worldPose(part.transform);
+            const float pitch = 10 * board.pitchMeters;
+            for (const auto& lead : contacts.at(part.kind)) {
+                const auto foot = glm::translate(local, lead);
+                const bool outside = std::abs(foot[3].x) >= board.gridWidth * pitch * .5f ||
+                                     std::abs(foot[3].z) >= board.gridHeight * pitch * .5f;
+                markPad(scene.debugLines, state.boards.at(part.board).pose * foot, outside);
+            }
+        } else {
+            markPad(scene.debugLines, pose, state.tool == Tool::Wick);
+        }
     }
     return scene;
 }

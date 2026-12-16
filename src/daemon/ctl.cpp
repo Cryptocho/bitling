@@ -167,16 +167,19 @@ std::string readPty(int fd, std::size_t maximum) {
 
 [[noreturn]] void usageError() {
     throw std::invalid_argument(
-        "usage: bitlingctl [--socket PATH] status|boards|board add ID [CHIP]|"
+        "usage: bitlingctl [--socket PATH] status|boards|board add ID [CHIP] "
+        "[--perfboard-36x24] [--soc-ram-mib 4..16]|"
         "board flash ID ELF|board inspect ID|board reset ID|board power ID on|off|"
-        "component add ID resistor OHMS|led [VF MAX]|oled|button|host_uart BOARD|"
-        "component remove ID|components|"
+        "board shell ID ASSET|none|"
+        "component add ID TYPE [OHMS|CHANNEL] [OPTIONS]|"
+        "component remove ID|component channel ID CHANNEL|components|"
         "wire|solder|disconnect|desolder DEVICE PIN DEVICE PIN|"
         "button ID on|off|pull DEVICE PIN none|up|down|"
         "step [--quanta N]|pin ID PIN|net DEVICE PIN|samples DEVICE PIN [MAX]|"
         "oled ID [--png FILE]|uart read|write ENDPOINT [COUNT|TEXT]|"
         "chrono [attach BOARD [ID]|BOARD]|nvram ID [WORD]|"
-        "host-uart [ENDPOINT]|host-socket list|rf|rf-peer|shutdown");
+        "host-uart [ENDPOINT]|host-socket list|rf|rf-peer|"
+        "entangled-peer|shutdown");
 }
 
 std::uint32_t parseQuanta(const char* text) {
@@ -233,6 +236,7 @@ int main(int argc, char** argv) {
             command == "components" || command == "connections" ||
             command == "host-uart" || command == "host-socket" ||
             command == "rf" || command == "rf-peer" ||
+            command == "entangled-peer" ||
             command == "shutdown") {
             if (command == "host-uart" && arg < argc) {
                 if (arg + 1 != argc) {
@@ -250,12 +254,15 @@ int main(int argc, char** argv) {
                     usageError();
                 }
                 request = makeRequest("host_socket.list");
-            } else if (command == "rf" || command == "rf-peer") {
+            } else if (command == "rf" || command == "rf-peer" ||
+                       command == "entangled-peer") {
                 if (arg != argc) {
                     usageError();
                 }
                 request = makeRequest(command == "rf" ? "rf.telemetry"
-                                                        : "host_rf_peer.status");
+                                 : command == "rf-peer"
+                                       ? "host_rf_peer.status"
+                                       : "host_entangled_peer.status");
             } else if (arg != argc) {
                 usageError();
             } else {
@@ -396,6 +403,14 @@ int main(int argc, char** argv) {
                     usageError();
                 }
                 request = makeRequest("component.remove", {{"id", argv[arg]}});
+            } else if (action == "channel") {
+                if (arg + 2 != argc) {
+                    usageError();
+                }
+                request = makeRequest(
+                    "workbench.command",
+                    {{"type", "channel"}, {"id", argv[arg]},
+                     {"channel_id", argv[arg + 1]}});
             } else if (action == "add") {
                 if (arg + 2 > argc) {
                     usageError();
@@ -403,32 +418,66 @@ int main(int argc, char** argv) {
                 const std::string id = argv[arg++];
                 const std::string type = argv[arg++];
                 json params{{"id", id}, {"type", type}};
+                const auto parseBoardOption = [&] {
+                    while (arg < argc) {
+                        const std::string option = argv[arg++];
+                        if (option == "--board" ||
+                            option == "--ohms" ||
+                            option == "--normalized-value" ||
+                            option == "--capacitance-farads") {
+                            if (arg >= argc) {
+                                usageError();
+                            }
+                            const std::string_view value = argv[arg++];
+                            if (option == "--board") {
+                                params["board"] = value;
+                            } else if (option == "--ohms") {
+                                params["ohms"] = std::stof(std::string(value));
+                            } else if (option == "--normalized-value") {
+                                params["normalized_value"] =
+                                    std::stof(std::string(value));
+                            } else {
+                                params["capacitance_farads"] =
+                                    std::stod(std::string(value));
+                            }
+                        } else {
+                            usageError();
+                        }
+                    }
+                };
                 if (type == "resistor") {
-                    if (arg + 1 != argc) {
+                    if (arg < argc &&
+                        std::string_view(argv[arg]) != "--board" &&
+                        std::string_view(argv[arg]) != "--ohms") {
+                        params["ohms"] = std::stof(argv[arg++]);
+                    }
+                    parseBoardOption();
+                    if (!params.contains("ohms")) {
                         usageError();
                     }
-                    params["ohms"] = std::stof(argv[arg++]);
                 } else if (type == "led") {
-                    if (arg < argc) {
+                    if (arg < argc &&
+                        std::string_view(argv[arg]) != "--board") {
                         params["forward_voltage"] = std::stof(argv[arg++]);
                     }
-                    if (arg < argc) {
+                    if (arg < argc &&
+                        std::string_view(argv[arg]) != "--board") {
                         params["max_current_ma"] = std::stof(argv[arg++]);
                     }
-                    if (arg != argc) {
-                        usageError();
-                    }
+                    parseBoardOption();
                 } else if (type == "oled" || type == "button" ||
                            type == "pot" || type == "speaker" ||
-                           type == "piezo" || type == "echo_crystal") {
-                    if (arg != argc) {
-                        usageError();
-                    }
+                           type == "piezo" || type == "echo_crystal" ||
+                           type == "host_audio_out" ||
+                           type == "ether_sense") {
+                    parseBoardOption();
                 } else if (type == "entangled_pin") {
-                    if (arg + 1 != argc) {
+                    if (arg >= argc ||
+                        std::string_view(argv[arg]) == "--board") {
                         usageError();
                     }
                     params["channel_id"] = argv[arg++];
+                    parseBoardOption();
                 } else if (type == "host_uart" || type == "chrono_cell") {
                     if (arg + 1 != argc) {
                         usageError();
@@ -440,7 +489,7 @@ int main(int argc, char** argv) {
                             {{"id", id}, {"board", params["board"]}});
                     }
                 } else {
-                    usageError();
+                    parseBoardOption();
                 }
                 if (request.is_null()) {
                     request = makeRequest("component.add", params);
@@ -497,12 +546,38 @@ int main(int argc, char** argv) {
             }
             const std::string action = argv[arg++];
             if (action == "add") {
-                if (arg >= argc || arg + 2 < argc) {
+                if (arg >= argc) {
                     usageError();
                 }
                 const std::string id = argv[arg++];
-                const std::string chip = arg < argc ? argv[arg++] : "BL-M0";
-                request = makeRequest("board.add", {{"id", id}, {"chip", chip}});
+                std::string chip = "BL-M0";
+                if (arg < argc && !std::string_view(argv[arg]).starts_with("--")) {
+                    chip = argv[arg++];
+                }
+                json params{{"id", id}, {"chip", chip}};
+                while (arg < argc) {
+                    const std::string option = argv[arg++];
+                    if (option == "--perfboard-36x24") {
+                        params["substrate_asset"] = "perfboard_36x24";
+                        params["grid_width"] = 36;
+                        params["grid_height"] = 24;
+                    } else if (option == "--soc-ram-mib") {
+                        if (arg >= argc) {
+                            usageError();
+                        }
+                        const unsigned mib =
+                            static_cast<unsigned>(std::stoul(argv[arg++]));
+                        if (mib < 4 || mib > 16) {
+                            throw std::invalid_argument(
+                                "SOC RAM must be 4-16 MiB");
+                        }
+                        params["soc_ram_bytes"] =
+                            static_cast<std::uint32_t>(mib) * 1024U * 1024U;
+                    } else {
+                        usageError();
+                    }
+                }
+                request = makeRequest("board.add", std::move(params));
             } else if (action == "flash") {
                 if (arg + 2 != argc) {
                     usageError();
@@ -541,6 +616,19 @@ int main(int argc, char** argv) {
                 }
                 request = makeRequest("board.power",
                                       {{"id", id}, {"powered", value == "on"}});
+            } else if (action == "shell") {
+                if (arg + 2 != argc) {
+                    usageError();
+                }
+                const std::string id = argv[arg++];
+                std::string asset = argv[arg++];
+                if (asset == "none") {
+                    asset.clear();
+                }
+                request = makeRequest(
+                    "workbench.command",
+                    {{"type", "board_shell"}, {"board", id},
+                     {"shell_asset", std::move(asset)}});
             } else {
                 usageError();
             }

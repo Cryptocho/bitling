@@ -113,6 +113,44 @@ bitling::daemon::HostRfPeerConfig parseHostRfPeer(std::string_view value) {
     return config;
 }
 
+bitling::daemon::EntangledChannelPeerConfig parseHostEntangledPeer(
+    std::string_view role, std::string_view channel,
+    std::string_view endpoints) {
+    bitling::daemon::EntangledChannelPeerConfig config;
+    if (role == "source") {
+        config.role = bitling::daemon::EntangledPeerRole::Source;
+    } else if (role == "sink") {
+        config.role = bitling::daemon::EntangledPeerRole::Sink;
+    } else {
+        throw std::invalid_argument(
+            "--host-entangled-peer role must be source or sink");
+    }
+    if (!bitling::sim::validChannelName(channel) ||
+        channel.size() >
+            bitling::daemon::EntangledChannelPeer::kMaxChannelIdBytes) {
+        throw std::invalid_argument(
+            "--host-entangled-peer needs a valid transport channel name");
+    }
+    config.channel_id = channel;
+    const std::size_t separator = endpoints.find('=');
+    if (separator == std::string_view::npos || separator == 0 ||
+        separator + 1 == endpoints.size()) {
+        throw std::invalid_argument(
+            "--host-entangled-peer endpoints must be LOCAL_IPV4:PORT=PEER_IPV4:PORT");
+    }
+    const auto [bindAddress, bindPort] =
+        parseIpv4Endpoint(endpoints.substr(0, separator),
+                          "--host-entangled-peer", true);
+    const auto [peerAddress, peerPort] =
+        parseIpv4Endpoint(endpoints.substr(separator + 1),
+                          "--host-entangled-peer", false);
+    config.bind_address = bindAddress;
+    config.bind_port = bindPort;
+    config.peer_address = peerAddress;
+    config.peer_port = peerPort;
+    return config;
+}
+
 std::filesystem::path defaultWorkspace() {
     if (const char* workspace = std::getenv("BITLING_WORKSPACE")) {
         return workspace;
@@ -146,6 +184,7 @@ void usage() {
         << "Usage: bitlingd [--workspace DIR] [--socket PATH] [--fixed-step] "
            "[--demo|--living] [--host-uart BOARD] "
            "[--host-socket PART=ENDPOINT] [--host-rf-peer LOCAL=PEER[,FREQ,BW]] "
+           "[--host-entangled-peer source|sink CHANNEL LOCAL=PEER] "
            "[--rsp BOARD:PORT]\n"
         << "  --fixed-step    advance only on explicit IPC step commands\n"
         << "  --demo          seed a new workspace with example boards/firmware\n"
@@ -153,6 +192,7 @@ void usage() {
         << "  --host-uart ID  explicitly enable a PTY bridge for board ID\n"
         << "  --host-socket   explicitly bind a saved UART part to a local socket\n"
         << "  --host-rf-peer  explicitly connect a numeric IPv4 UDP RF peer\n"
+        << "  --host-entangled-peer ROLE CHANNEL LOCAL=PEER opt in to one directed pin channel\n"
         << "  --rsp BOARD:PORT opt in to a localhost-only GDB RSP endpoint\n";
 }
 
@@ -180,7 +220,8 @@ int main(int argc, char** argv) {
             } else if (option == "--workspace" || option == "--socket" ||
                        option == "--host-uart" || option == "--rsp" ||
                        option == "--host-socket" ||
-                       option == "--host-rf-peer") {
+                       option == "--host-rf-peer" ||
+                       option == "--host-entangled-peer") {
                 if (++arg >= argc) {
                     throw std::invalid_argument(option + " requires a value");
                 }
@@ -200,6 +241,19 @@ int main(int argc, char** argv) {
                     }
                     workspaceOptions.hostRfPeer =
                         parseHostRfPeer(argv[arg]);
+                } else if (option == "--host-entangled-peer") {
+                    if (workspaceOptions.hostEntangledPeer) {
+                        throw std::invalid_argument(
+                            "--host-entangled-peer may be specified only once");
+                    }
+                    if (arg + 2 >= argc) {
+                        throw std::invalid_argument(
+                            "--host-entangled-peer requires ROLE CHANNEL LOCAL=PEER");
+                    }
+                    workspaceOptions.hostEntangledPeer =
+                        parseHostEntangledPeer(argv[arg], argv[arg + 1],
+                                               argv[arg + 2]);
+                    arg += 2;
                 } else {
                     workspaceOptions.hostUartBoards.emplace_back(argv[arg]);
                 }

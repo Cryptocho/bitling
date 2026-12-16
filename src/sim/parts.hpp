@@ -20,6 +20,8 @@ enum class LogicGate : std::uint8_t { And, Or, Xor, Nand, Nor, Not };
 [[nodiscard]] float logicGateVoltage(LogicGate gate, float aVoltage,
                                      float bVoltage = 0.0F) noexcept;
 
+[[nodiscard]] bool controlOn(float normalizedValue) noexcept;
+
 // Asset pin order 0..15 is QB,QC,QD,QE,QF,QG,QH,GND,QH',/SRCLR,SRCLK,
 // RCLK,/OE,SER,QA,VCC. Bits 0..7 below instead correspond to QA..QH.
 // Clock edges are sampled once per simulation sample; changes affect outputs
@@ -68,6 +70,7 @@ public:
     explicit ToggleSwitch(bool on = false) noexcept : on_(on) {}
 
     void setOn(bool on) noexcept { on_ = on; }
+    void setPosition(float normalizedValue) noexcept;
     [[nodiscard]] bool on() const noexcept { return on_; }
     [[nodiscard]] bool contactsClosed() const noexcept { return on_; }
 
@@ -75,10 +78,15 @@ private:
     bool on_ = false;
 };
 
-// Assets regulator leads are GND, 5V, 3V3; the enable is ctrl_sw_0. An ideal
-// enabled 5V-to-3.3V regulator produces no output under its target voltage.
-[[nodiscard]] float regulatorOutputVoltage(float inputVoltage,
-                                           bool enabled) noexcept;
+// Assets regulator leads are GND, 5V, 3V3. It is a self-powered module:
+// ground remains common; its positive rails are HiZ while disabled.
+struct RegulatorRails final {
+    float groundVoltage = 0.0F;
+    std::optional<float> fiveVolt;
+    std::optional<float> threeVolt3;
+};
+
+[[nodiscard]] RegulatorRails regulatorRails(bool enabled) noexcept;
 
 // A/K threshold helper only: Desk's existing diode branch remains responsible
 // for solving branch current and voltage.

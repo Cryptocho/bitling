@@ -5,11 +5,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace bitling::workbench {
 
-using AudioEmitterId = std::uint32_t;
+struct AudioEmitterId final {
+    std::uint32_t slot = 0;
+    std::uint32_t generation = 0;
+
+    friend bool operator==(const AudioEmitterId&, const AudioEmitterId&) = default;
+};
 
 struct AudioEmitterParams final {
     glm::vec3 position{0.0f};
@@ -42,9 +48,11 @@ public:
     SpatialAudioMixer(SpatialAudioMixer&&) = delete;
     SpatialAudioMixer& operator=(SpatialAudioMixer&&) = delete;
 
-    // Emitters are allocated once and retained until this mixer is destroyed.
-    // Throws std::length_error when maxEmitters has been reached.
-    [[nodiscard]] AudioEmitterId createEmitter(AudioEmitterParams params = {});
+    // Full capacity returns nullopt. Removal/reuse is safe against an in-flight
+    // render callback; the sole producer must stop pushing before removal.
+    [[nodiscard]] std::optional<AudioEmitterId> createEmitter(
+        AudioEmitterParams params = {});
+    void removeEmitter(AudioEmitterId emitter) noexcept;
     void setEmitterPosition(AudioEmitterId emitter, glm::vec3 position) noexcept;
     void setEmitterGain(AudioEmitterId emitter, float gain) noexcept;
     void setDirectMonitor(AudioEmitterId emitter, bool enabled) noexcept;

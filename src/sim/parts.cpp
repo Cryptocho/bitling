@@ -38,6 +38,10 @@ float logicGateVoltage(LogicGate gate, float aVoltage,
     return result ? kLogicHighVoltage : 0.0F;
 }
 
+bool controlOn(float normalizedValue) noexcept {
+    return std::isfinite(normalizedValue) && normalizedValue >= 0.5F;
+}
+
 void ShiftRegister595::sample(float serialData, float shiftClock,
                               float latchClock, float shiftClearN,
                               float outputEnableN) noexcept {
@@ -109,12 +113,15 @@ EncoderContacts QuadratureEncoder::contacts() const noexcept {
     return contacts_;
 }
 
-float regulatorOutputVoltage(float inputVoltage, bool enabled) noexcept {
-    if (!enabled || !std::isfinite(inputVoltage) ||
-        inputVoltage < kLogicHighVoltage) {
-        return 0.0F;
+void ToggleSwitch::setPosition(float normalizedValue) noexcept {
+    on_ = controlOn(normalizedValue);
+}
+
+RegulatorRails regulatorRails(bool enabled) noexcept {
+    if (!enabled) {
+        return {};
     }
-    return kLogicHighVoltage;
+    return {0.0F, 5.0F, kLogicHighVoltage};
 }
 
 bool diodeConducts(float anodeVoltage, float cathodeVoltage,

@@ -1,4 +1,5 @@
 #include "peer.hpp"
+#include "sim/circuit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -28,11 +30,24 @@ constexpr std::size_t kHeaderBytes = 51;
 constexpr std::size_t kMaxTransmitterBytes = 255;
 constexpr std::uint32_t kLowestFrequencyHz = 400'000'000;
 constexpr std::uint32_t kHighestFrequencyHz = 500'000'000;
+constexpr std::array<std::uint8_t, 4> kEntangledMagic{'B', 'L', 'E', 'P'};
+constexpr std::uint8_t kEntangledVersion = 1;
+constexpr std::size_t kEntangledHeaderBytes = 15;
+constexpr std::size_t kMaxDatagramsPerPoll = 64;
 static_assert(sizeof(double) == sizeof(std::uint64_t) &&
               std::numeric_limits<double>::is_iec559);
+static_assert(sizeof(float) == sizeof(std::uint32_t) &&
+              std::numeric_limits<float>::is_iec559);
 
 void throwSystemError(const char* operation) {
     throw std::system_error(errno, std::generic_category(), operation);
+}
+
+bool peerUnavailable(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS ||
+           error == ECONNREFUSED || error == ENETUNREACH ||
+           error == EHOSTUNREACH || error == EHOSTDOWN ||
+           error == ENETDOWN;
 }
 
 void validateBand(std::uint32_t frequency_hz, std::uint32_t bandwidth_hz) {
@@ -184,6 +199,103 @@ sockaddr_in ipv4Address(const std::string& address, std::uint16_t port) {
     return result;
 }
 
+int openConnectedUdp(const std::string& bind_address,
+                     std::uint16_t bind_port,
+                     const std::string& peer_address,
+                     std::uint16_t peer_port,
+                     std::uint16_t& bound_port,
+                     const char* error_prefix) {
+    const auto local = ipv4Address(bind_address, bind_port);
+    const auto remote = ipv4Address(peer_address, peer_port);
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        throwSystemError(error_prefix);
+    }
+    try {
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&local),
+                   sizeof(local)) < 0) {
+            throwSystemError(error_prefix);
+        }
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&remote),
+                      sizeof(remote)) < 0) {
+            throwSystemError(error_prefix);
+        }
+        const auto current_flags = ::fcntl(fd, F_GETFL, 0);
+        if (current_flags < 0 ||
+            ::fcntl(fd, F_SETFL, current_flags | O_NONBLOCK) < 0) {
+            throwSystemError(error_prefix);
+        }
+        sockaddr_in bound{};
+        socklen_t bound_size = sizeof(bound);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound),
+                          &bound_size) < 0) {
+            throwSystemError(error_prefix);
+        }
+        bound_port = ntohs(bound.sin_port);
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    return fd;
+}
+
+std::vector<std::uint8_t> encodeEntangledUpdate(
+    std::string_view channel_id, std::uint64_t sequence,
+    std::span<const float> samples) {
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(kEntangledHeaderBytes + channel_id.size() +
+                  samples.size() * sizeof(float));
+    bytes.insert(bytes.end(), kEntangledMagic.begin(), kEntangledMagic.end());
+    bytes.push_back(kEntangledVersion);
+    appendU16(bytes, static_cast<std::uint16_t>(channel_id.size()));
+    appendU64(bytes, sequence);
+    bytes.insert(bytes.end(), channel_id.begin(), channel_id.end());
+    for (const float sample : samples) {
+        appendU32(bytes, std::bit_cast<std::uint32_t>(sample));
+    }
+    return bytes;
+}
+
+std::optional<EntangledChannelUpdate> decodeEntangledUpdate(
+    std::span<const std::uint8_t> bytes, std::string_view expected_channel) {
+    if (bytes.size() < kEntangledHeaderBytes ||
+        bytes.size() > EntangledChannelPeer::kMaxDatagramBytes ||
+        !std::equal(kEntangledMagic.begin(), kEntangledMagic.end(),
+                    bytes.begin()) ||
+        bytes[4] != kEntangledVersion) {
+        return std::nullopt;
+    }
+    const auto channel_size = static_cast<std::size_t>(readU16(bytes, 5));
+    const auto expected_size = kEntangledHeaderBytes + channel_size +
+                               kEntangledSamplesPerUpdate * sizeof(float);
+    if (channel_size == 0 ||
+        channel_size > EntangledChannelPeer::kMaxChannelIdBytes ||
+        expected_size != bytes.size()) {
+        return std::nullopt;
+    }
+
+    const auto* channel_bytes =
+        reinterpret_cast<const char*>(bytes.data() + kEntangledHeaderBytes);
+    const std::string channel_id(channel_bytes, channel_size);
+    if (channel_id != expected_channel ||
+        !bitling::sim::validChannelName(channel_id)) {
+        return std::nullopt;
+    }
+
+    EntangledChannelUpdate update;
+    update.channel_id = channel_id;
+    update.sequence = readU64(bytes, 7);
+    std::size_t offset = kEntangledHeaderBytes + channel_size;
+    for (auto& sample : update.samples) {
+        sample = std::bit_cast<float>(readU32(bytes, offset));
+        offset += sizeof(float);
+        if (!std::isfinite(sample) || sample < 0.0F || sample > 3.3F) {
+            return std::nullopt;
+        }
+    }
+    return update;
+}
+
 } // namespace
 
 HostRfPeer::~HostRfPeer() {
@@ -200,43 +312,10 @@ bool HostRfPeer::activate(HostRfPeerConfig config) {
         throw std::invalid_argument("RF peer address and peer port are required");
     }
     validateBand(config.frequency_hz, config.bandwidth_hz);
-    const auto local = ipv4Address(config.bind_address, config.bind_port);
-    const auto remote = ipv4Address(config.peer_address, config.peer_port);
-
-    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        throwSystemError("RF peer socket");
-    }
-    try {
-        if (::bind(fd, reinterpret_cast<const sockaddr*>(&local),
-                   sizeof(local)) < 0) {
-            throwSystemError("RF peer bind");
-        }
-        if (::connect(fd, reinterpret_cast<const sockaddr*>(&remote),
-                      sizeof(remote)) < 0) {
-            throwSystemError("RF peer connect");
-        }
-
-        const auto current_flags = ::fcntl(fd, F_GETFL, 0);
-        if (current_flags < 0 ||
-            ::fcntl(fd, F_SETFL, current_flags | O_NONBLOCK) < 0) {
-            throwSystemError("RF peer nonblocking mode");
-        }
-
-        sockaddr_in bound{};
-        socklen_t bound_size = sizeof(bound);
-        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound),
-                          &bound_size) < 0) {
-            throwSystemError("RF peer getsockname");
-        }
-
-        socket_fd_ = fd;
-        bound_port_ = ntohs(bound.sin_port);
-        config_ = std::move(config);
-    } catch (...) {
-        ::close(fd);
-        throw;
-    }
+    socket_fd_ = openConnectedUdp(
+        config.bind_address, config.bind_port, config.peer_address,
+        config.peer_port, bound_port_, "RF peer socket setup");
+    config_ = std::move(config);
     return true;
 }
 
@@ -312,6 +391,135 @@ std::size_t HostRfPeer::poll(RfEther& ether) {
         }
     }
     return accepted;
+}
+
+EntangledChannelPeer::~EntangledChannelPeer() {
+    deactivate();
+}
+
+bool EntangledChannelPeer::activate(EntangledChannelPeerConfig config) {
+    deactivate();
+    if (!config.trusted) {
+        return false;
+    }
+    if (config.channel_id.size() >
+            EntangledChannelPeer::kMaxChannelIdBytes ||
+        !bitling::sim::validChannelName(config.channel_id)) {
+        throw std::invalid_argument("invalid entangled channel id");
+    }
+    if (config.peer_port == 0 || config.peer_address.empty() ||
+        config.bind_address.empty()) {
+        throw std::invalid_argument(
+            "entangled peer address and peer port are required");
+    }
+    if (config.role != EntangledPeerRole::Source &&
+        config.role != EntangledPeerRole::Sink) {
+        throw std::invalid_argument("invalid entangled peer role");
+    }
+    socket_fd_ = openConnectedUdp(
+        config.bind_address, config.bind_port, config.peer_address,
+        config.peer_port, bound_port_, "entangled peer socket setup");
+    config_ = std::move(config);
+    return true;
+}
+
+void EntangledChannelPeer::deactivate() noexcept {
+    if (socket_fd_ >= 0) {
+        ::close(socket_fd_);
+        socket_fd_ = -1;
+    }
+    bound_port_ = 0;
+    config_ = {};
+    sent_sequence_ = 0;
+    received_sequence_ = 0;
+    updates_.clear();
+}
+
+bool EntangledChannelPeer::enabled() const noexcept {
+    return socket_fd_ >= 0;
+}
+
+std::uint16_t EntangledChannelPeer::boundPort() const noexcept {
+    return bound_port_;
+}
+
+bool EntangledChannelPeer::sendSamples(std::span<const float> samples) {
+    if (!enabled() || config_.role != EntangledPeerRole::Source ||
+        samples.size() != kEntangledSamplesPerUpdate ||
+        sent_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+        return false;
+    }
+    for (const auto sample : samples) {
+        if (!std::isfinite(sample) || sample < 0.0F || sample > 3.3F) {
+            return false;
+        }
+    }
+
+    const auto next_sequence = sent_sequence_ + 1;
+    const auto bytes =
+        encodeEntangledUpdate(config_.channel_id, next_sequence, samples);
+    while (true) {
+        const auto sent = ::send(socket_fd_, bytes.data(), bytes.size(), 0);
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (peerUnavailable(errno)) {
+                return false;
+            }
+            throwSystemError("entangled peer send");
+        }
+        if (static_cast<std::size_t>(sent) != bytes.size()) {
+            throw std::runtime_error(
+                "entangled peer sent a partial UDP datagram");
+        }
+        sent_sequence_ = next_sequence;
+        return true;
+    }
+}
+
+std::optional<EntangledChannelUpdate> EntangledChannelPeer::poll() {
+    if (!enabled() || config_.role != EntangledPeerRole::Sink) {
+        return std::nullopt;
+    }
+
+    std::array<std::uint8_t, kMaxDatagramBytes + 1> buffer{};
+    std::size_t datagrams_read = 0;
+    while (updates_.size() < kMaxQueuedUpdates &&
+           datagrams_read < kMaxDatagramsPerPoll) {
+        const auto received =
+            ::recv(socket_fd_, buffer.data(), buffer.size(), 0);
+        if (received < 0) {
+            if (peerUnavailable(errno)) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            throwSystemError("entangled peer receive");
+        }
+        ++datagrams_read;
+        const auto size = static_cast<std::size_t>(received);
+        if (size > kMaxDatagramBytes) {
+            continue;
+        }
+        auto update = decodeEntangledUpdate(
+            std::span<const std::uint8_t>(buffer.data(), size),
+            config_.channel_id);
+        if (!update || update->sequence == 0 ||
+            update->sequence <= received_sequence_) {
+            continue;
+        }
+        received_sequence_ = update->sequence;
+        updates_.push_back(std::move(*update));
+    }
+
+    if (updates_.empty()) {
+        return std::nullopt;
+    }
+    auto update = std::move(updates_.front());
+    updates_.pop_front();
+    return update;
 }
 
 } // namespace bitling::daemon

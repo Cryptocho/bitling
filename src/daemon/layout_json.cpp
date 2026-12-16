@@ -66,6 +66,18 @@ constexpr std::pair<Pin, std::string_view> kNamedPins[] = {
     {Pin::Contact4, "CONTACT4"}, {Pin::Contact5, "CONTACT5"},
     {Pin::I2c0Scl, "I2C0_SCL"}, {Pin::I2c0Sda, "I2C0_SDA"},
     {Pin::Scl, "SCL"}, {Pin::Sda, "SDA"},
+    {Pin::Spi1Sck, "SPI1_SCK"}, {Pin::Spi1Mosi, "SPI1_MOSI"},
+    {Pin::Spi1Cs, "SPI1_CS"}, {Pin::D1, "D1"}, {Pin::D2, "D2"},
+    {Pin::D3, "D3"}, {Pin::Dc, "DC"},
+    {Pin::Contact0, "CONTACT0"}, {Pin::Contact1, "CONTACT1"},
+    {Pin::Contact6, "CONTACT6"}, {Pin::Contact7, "CONTACT7"},
+    {Pin::Contact8, "CONTACT8"}, {Pin::Contact9, "CONTACT9"},
+    {Pin::Contact10, "CONTACT10"}, {Pin::Contact11, "CONTACT11"},
+    {Pin::Contact12, "CONTACT12"}, {Pin::Contact13, "CONTACT13"},
+    {Pin::Contact14, "CONTACT14"}, {Pin::Contact15, "CONTACT15"},
+    {Pin::Plus, "PLUS"}, {Pin::Minus, "MINUS"}, {Pin::K, "K"},
+    {Pin::Common, "COMMON"}, {Pin::V5, "V5"}, {Pin::Y, "Y"},
+    {Pin::R, "R"}, {Pin::G, "G"},
 };
 
 std::string pinName(Pin pin) {
@@ -129,6 +141,33 @@ Chip parseChip(std::string_view value) {
     throw std::invalid_argument("unknown chip type: " + std::string(value));
 }
 
+json boardToJson(const sim::Board& board) {
+    return {{"id", board.id}, {"chip", chipName(board.chip)},
+            {"substrate_asset", board.substrateAsset},
+            {"shell_asset", board.shellAsset},
+            {"transform", transformToJson(board.transform)},
+            {"shell_transform", transformToJson(board.shellTransform)},
+            {"grid_width", board.gridWidth}, {"grid_height", board.gridHeight},
+            {"pitch_meters", board.pitchMeters}, {"powered", board.powered},
+            {"ram_bytes", board.ramBytes}};
+}
+
+sim::Board boardFromJson(const json& value) {
+    sim::Board board;
+    board.id = value.at("id").get<std::string>();
+    board.chip = parseChip(value.at("chip").get<std::string>());
+    board.substrateAsset = value.at("substrate_asset").get<std::string>();
+    board.shellAsset = value.at("shell_asset").get<std::string>();
+    board.transform = transformFromJson(value.at("transform"));
+    board.shellTransform = transformFromJson(value.at("shell_transform"));
+    board.gridWidth = value.at("grid_width").get<int>();
+    board.gridHeight = value.at("grid_height").get<int>();
+    board.pitchMeters = value.at("pitch_meters").get<float>();
+    board.powered = value.at("powered").get<bool>();
+    board.ramBytes = value.value("ram_bytes", std::size_t{0});
+    return board;
+}
+
 std::string pullName(Pull value) {
     switch (value) {
     case Pull::None: return "none";
@@ -170,16 +209,7 @@ sim::Endpoint endpointFromJson(const json& value) {
 
 json layoutToJson(const sim::Layout& layout) {
     json boards = json::array();
-    for (const auto& board : layout.boards) {
-        boards.push_back({
-            {"id", board.id}, {"chip", chipName(board.chip)},
-            {"substrate_asset", board.substrateAsset}, {"shell_asset", board.shellAsset},
-            {"transform", transformToJson(board.transform)},
-            {"shell_transform", transformToJson(board.shellTransform)},
-            {"grid_width", board.gridWidth}, {"grid_height", board.gridHeight},
-            {"pitch_meters", board.pitchMeters}, {"powered", board.powered},
-        });
-    }
+    for (const auto& board : layout.boards) boards.push_back(boardToJson(board));
 
     json parts = json::array();
     for (const auto& part : layout.parts) {
@@ -188,6 +218,7 @@ json layoutToJson(const sim::Layout& layout) {
             {"transform", transformToJson(part.transform)}, {"fixed", part.fixed},
             {"normalized_value", part.normalizedValue},
             {"resistance_ohms", part.resistanceOhms},
+            {"capacitance_farads", part.capacitanceFarads},
             {"chrono_elapsed_seconds", part.chronoElapsedSeconds},
             {"chrono_unix_epoch_seconds", part.chronoUnixEpochSeconds},
             {"channel_id", part.channelId},
@@ -236,15 +267,7 @@ sim::Layout layoutFromJson(const json& value) {
     result.nextPartId = value.at("next_part_id").get<std::uint64_t>();
 
     for (const auto& item : value.at("boards")) {
-        result.boards.push_back({
-            item.at("id").get<std::string>(), parseChip(item.at("chip").get<std::string>()),
-            item.at("substrate_asset").get<std::string>(),
-            item.at("shell_asset").get<std::string>(),
-            transformFromJson(item.at("transform")),
-            transformFromJson(item.at("shell_transform")),
-            item.at("grid_width").get<int>(), item.at("grid_height").get<int>(),
-            item.at("pitch_meters").get<float>(), item.at("powered").get<bool>(),
-        });
+        result.boards.push_back(boardFromJson(item));
     }
 
     for (const auto& item : value.at("parts")) {
@@ -253,6 +276,7 @@ sim::Layout layoutFromJson(const json& value) {
             item.at("board").get<std::string>(), transformFromJson(item.at("transform")),
             item.at("fixed").get<bool>(), item.at("normalized_value").get<float>(),
             item.at("resistance_ohms").get<float>(),
+            item.value("capacitance_farads", 1.0e-6),
             item.at("chrono_elapsed_seconds").get<std::uint64_t>(),
             item.at("chrono_unix_epoch_seconds").get<std::uint64_t>(),
             item.value("channel_id", std::string{}),
@@ -300,6 +324,8 @@ json serializeTransform(const sim::Transform& value) { return transformToJson(va
 sim::Transform deserializeTransform(const json& value) {
     return transformFromJson(value);
 }
+json serializeBoard(const sim::Board& value) { return boardToJson(value); }
+sim::Board deserializeBoard(const json& value) { return boardFromJson(value); }
 
 } // namespace json_detail
 

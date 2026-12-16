@@ -6,22 +6,33 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <numbers>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
 
 using bitling::workbench::SpatialAudioMixer;
 using bitling::workbench::Soundscape;
+using bitling::workbench::AudioEmitterId;
 
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+AudioEmitterId createEmitter(SpatialAudioMixer& mixer,
+                             bitling::workbench::AudioEmitterParams params = {}) {
+    const auto emitter = mixer.createEmitter(params);
+    require(emitter.has_value(), "audio emitter capacity unexpectedly full");
+    return *emitter;
 }
 
 float channelEnergy(const std::vector<float>& stereo, std::size_t channel) {
@@ -34,9 +45,9 @@ float channelEnergy(const std::vector<float>& stereo, std::size_t channel) {
 
 void testDownsamplingAndStereoMix() {
     SpatialAudioMixer mixer;
-    const auto firstEmitter = mixer.createEmitter(
+    const auto firstEmitter = createEmitter(mixer,
         {.position = {0.0f, 0.0f, -1.0f}, .minDistance = 1.0f});
-    const auto secondEmitter = mixer.createEmitter(
+    const auto secondEmitter = createEmitter(mixer,
         {.position = {0.0f, 0.0f, -1.0f}, .minDistance = 1.0f});
     const std::array<float, 6> pcm{1.0f, -1.0f, 0.2f, 0.6f, 0.9f, 0.9f};
     require(mixer.pushPcm96k(firstEmitter, pcm) == pcm.size() &&
@@ -57,7 +68,7 @@ void testDownsamplingAndStereoMix() {
 
 void testPanningFlipAndMovingListener() {
     SpatialAudioMixer mixer;
-    const auto emitter = mixer.createEmitter(
+    const auto emitter = createEmitter(mixer,
         {.position = {1.0f, 0.0f, 0.0f}, .minDistance = 1.0f});
     const std::array<float, 256> pcm = [] {
         std::array<float, 256> samples{};
@@ -89,7 +100,7 @@ void testPanningFlipAndMovingListener() {
 
 float renderDistanceGain(float distance) {
     SpatialAudioMixer mixer;
-    const auto emitter = mixer.createEmitter(
+    const auto emitter = createEmitter(mixer,
         {.position = {0.0f, 0.0f, -distance},
          .minDistance = 1.0f,
          .maxDistance = 100.0f,
@@ -113,7 +124,7 @@ void testDistanceFalloffAndDirectMonitor() {
             "distance attenuation did not reduce far-source energy");
 
     SpatialAudioMixer mixer;
-    const auto emitter = mixer.createEmitter(
+    const auto emitter = createEmitter(mixer,
         {.position = {1.0f, 0.0f, 0.0f}, .minDistance = 1.0f});
     std::array<float, 64> pcm{};
     pcm.fill(0.5f);
@@ -137,7 +148,7 @@ void testDistanceFalloffAndDirectMonitor() {
 
 void testVoltageInputAndUnderrunOverrun() {
     SpatialAudioMixer mixer;
-    const auto emitter = mixer.createEmitter(
+    const auto emitter = createEmitter(mixer,
         {.position = {0.0f, 0.0f, -1.0f}, .minDistance = 1.0f});
     const std::array<float, 2> volts{3.3f, 3.3f};
     require(mixer.pushVoltages96k(emitter, volts) == volts.size(),
@@ -187,18 +198,29 @@ void testVoltageInputAndUnderrunOverrun() {
 
 void testCapacityAndInvalidInput() {
     SpatialAudioMixer mixer(1);
-    (void)mixer.createEmitter();
-    bool full = false;
-    try {
-        (void)mixer.createEmitter();
-    } catch (const std::length_error&) {
-        full = true;
-    }
-    require(full, "emitter capacity limit was not enforced");
+    const auto first = createEmitter(mixer);
+    require(!mixer.createEmitter(),
+            "emitter capacity exhaustion did not return an empty result");
+
+    const std::array<float, 2> oldSamples{0.75f, 0.75f};
+    require(mixer.pushPcm96k(first, oldSamples) == oldSamples.size(),
+            "initial emitter did not accept samples");
+    mixer.removeEmitter(first);
+    const auto reused = mixer.createEmitter();
+    require(reused && reused->slot == first.slot &&
+                reused->generation != first.generation,
+            "removed emitter slot was not safely recycled");
+    require(mixer.pushPcm96k(first, oldSamples) == 0,
+            "stale emitter ID wrote into a reused slot");
+    std::array<float, 2> silence{1.0f, 1.0f};
+    mixer.renderStereo48k(silence);
+    require(silence[0] == 0.0f && silence[1] == 0.0f &&
+                mixer.stats(*reused).underrunSamples == 2,
+            "reused emitter retained its predecessor's queued samples or stats");
 
     bool invalidVoltageScale = false;
     try {
-        (void)mixer.pushVoltages96k(0, {}, 0.0f);
+        (void)mixer.pushVoltages96k(AudioEmitterId{}, {}, 0.0f);
     } catch (const std::invalid_argument&) {
         invalidVoltageScale = true;
     }
@@ -221,6 +243,214 @@ void queueFrameAudio(bitling::Desk& desk, const bitling::PinRef& speakerPin,
     desk.queueAnalogSamples(speakerPin, speaker);
     desk.queueAnalogSamples(piezoPin, piezo);
     desk.step();
+}
+
+bitling::daemon::Frame makeAudioFrame(
+    const std::string& source, bitling::sim::Vec3 position,
+    std::uint64_t firstSample, std::span<const float> volts,
+    std::uint64_t droppedSamples = 0) {
+    bitling::daemon::Frame frame;
+    frame.sampleIndex = firstSample + volts.size();
+    frame.audioSources.push_back({source, position});
+    bitling::daemon::AudioBlock block;
+    block.source = source;
+    block.firstSample = firstSample;
+    block.droppedSamples = droppedSamples;
+    block.voltages.assign(volts.begin(), volts.end());
+    frame.audio.push_back(std::move(block));
+    return frame;
+}
+
+bitling::daemon::Frame makeSourceOnlyFrame(
+    const std::string& source, bitling::sim::Vec3 position) {
+    bitling::daemon::Frame frame;
+    frame.audioSources.push_back({source, position});
+    return frame;
+}
+
+std::vector<float> makeTone(std::size_t sampleCount, float frequencyHz,
+                            float amplitudeVolts = 0.5f) {
+    std::vector<float> volts(sampleCount);
+    for (std::size_t i = 0; i < sampleCount; ++i) {
+        const float phase = 2.0f * std::numbers::pi_v<float> * frequencyHz *
+                            static_cast<float>(i) /
+                            static_cast<float>(SpatialAudioMixer::inputSampleRate);
+        volts[i] = 1.65f + amplitudeVolts * std::sin(phase);
+    }
+    return volts;
+}
+
+void testConcurrentEmitterRetirement() {
+    SpatialAudioMixer mixer(1);
+    AudioEmitterId emitter = createEmitter(mixer);
+    std::atomic<bool> stop{false};
+    std::thread callback([&] {
+        std::array<float, 32> output{};
+        while (!stop.load(std::memory_order_acquire)) {
+            mixer.renderStereo48k(output);
+        }
+    });
+
+    std::array<float, 64> samples{};
+    samples.fill(0.4f);
+    bool recycled = true;
+    for (int i = 0; i < 64; ++i) {
+        (void)mixer.pushPcm96k(emitter, samples);
+        mixer.removeEmitter(emitter);
+        const auto next = mixer.createEmitter();
+        if (!next) {
+            recycled = false;
+            break;
+        }
+        emitter = *next;
+    }
+    stop.store(true, std::memory_order_release);
+    callback.join();
+    require(recycled,
+            "emitter slot was not reusable while a render callback was active");
+}
+
+void testContinuousDcBlockerAndFrameSplits() {
+    constexpr std::size_t sampleCount = 1024;
+    constexpr std::size_t split = 384;
+    const std::vector<float> tone = makeTone(sampleCount, 35.0f);
+    const bitling::sim::Vec3 sourcePosition{0.0f, 0.0f, -0.1f};
+    const glm::vec3 listenerPosition{0.0f, 0.0f, 0.0f};
+
+    Soundscape whole(1);
+    whole.update(makeAudioFrame("bass", sourcePosition, 0, tone),
+                 listenerPosition);
+    std::vector<float> wholeOutput(sampleCount);
+    whole.mixer().renderStereo48k(wholeOutput);
+
+    Soundscape splitStream(1);
+    splitStream.update(makeAudioFrame(
+                           "bass", sourcePosition, 0,
+                           std::span<const float>(tone.data(), split)),
+                       listenerPosition);
+    std::vector<float> splitOutput(sampleCount);
+    splitStream.mixer().renderStereo48k(
+        std::span<float>(splitOutput.data(), split));
+    splitStream.update(makeAudioFrame(
+                           "bass", sourcePosition, split,
+                           std::span<const float>(tone.data() + split,
+                                                  tone.size() - split)),
+                       listenerPosition);
+    splitStream.mixer().renderStereo48k(
+        std::span<float>(splitOutput.data() + split, sampleCount - split));
+
+    for (std::size_t i = 0; i < sampleCount; ++i) {
+        require(std::abs(wholeOutput[i] - splitOutput[i]) < 1.0e-6f,
+                "DC blocking changed when a low-frequency stream was split");
+    }
+    require(channelEnergy(wholeOutput, 0) > 1.0f,
+            "DC blocker removed the low-frequency signal with its DC offset");
+
+    Soundscape idle(1);
+    const std::vector<float> constant(128, 3.3f);
+    idle.update(makeAudioFrame("idle", sourcePosition, 0, constant),
+                listenerPosition);
+    std::vector<float> silence(constant.size(), 1.0f);
+    idle.mixer().renderStereo48k(silence);
+    require(std::all_of(silence.begin(), silence.end(),
+                        [](float sample) { return sample == 0.0f; }),
+            "constant DC at source initialization was audible");
+}
+
+void testTransientBlocksOverlapAndDroppedDuration() {
+    const bitling::sim::Vec3 position{0.0f, 0.0f, -0.1f};
+    const glm::vec3 listener{0.0f, 0.0f, 0.0f};
+    const std::vector<float> tone = makeTone(192, 60.0f);
+    Soundscape overlap(1);
+    Soundscape contiguous(1);
+    overlap.update(makeAudioFrame(
+                       "source", position, 0,
+                       std::span<const float>(tone.data(), 128)),
+                   listener);
+    overlap.update(makeAudioFrame(
+                       "source", position, 64,
+                       std::span<const float>(tone.data() + 64, 128)),
+                   listener);
+    contiguous.update(makeAudioFrame("source", position, 0, tone), listener);
+    std::vector<float> overlapOutput(192);
+    std::vector<float> contiguousOutput(192);
+    overlap.mixer().renderStereo48k(overlapOutput);
+    contiguous.mixer().renderStereo48k(contiguousOutput);
+    for (std::size_t i = 0; i < overlapOutput.size(); ++i) {
+        require(std::abs(overlapOutput[i] - contiguousOutput[i]) < 1.0e-6f,
+                "overlapping Frame blocks replayed consumed samples");
+    }
+
+    Soundscape transient(1);
+    const std::vector<float> first = makeTone(64, 440.0f);
+    transient.update(makeAudioFrame("live", position, 0, first), listener);
+    std::vector<float> output(32);
+    transient.mixer().renderStereo48k(output); // Consume only half of the block.
+    transient.update(makeSourceOnlyFrame("live", position), listener);
+    std::fill(output.begin(), output.end(), 0.0f);
+    transient.mixer().renderStereo48k(output);
+    require(channelEnergy(output, 0) > 0.0f || channelEnergy(output, 1) > 0.0f,
+            "a transient missing block muted buffered output");
+
+    const std::vector<float> resumed = makeTone(64, 440.0f);
+    transient.update(makeAudioFrame("live", position, 128, resumed, 64),
+                     listener);
+    std::fill(output.begin(), output.end(), 0.0f);
+    transient.mixer().renderStereo48k(output);
+    require(channelEnergy(output, 0) > 0.0f || channelEnergy(output, 1) > 0.0f,
+            "dropped sample duration delayed current audio");
+
+    transient.update(makeAudioFrame("live", position, 192, resumed), listener);
+    bitling::daemon::Frame removed;
+    transient.update(removed, listener);
+    std::fill(output.begin(), output.end(), 1.0f);
+    transient.mixer().renderStereo48k(output);
+    require(std::all_of(output.begin(), output.end(),
+                        [](float sample) { return sample == 0.0f; }),
+            "source removal played stale buffered samples");
+    transient.update(makeSourceOnlyFrame("live", position), listener);
+    std::fill(output.begin(), output.end(), 1.0f);
+    transient.mixer().renderStereo48k(output);
+    require(std::all_of(output.begin(), output.end(),
+                        [](float sample) { return sample == 0.0f; }),
+            "reinserted source inherited its removed predecessor's queue");
+}
+
+void testSoundscapeSourceChurnAndCapacity() {
+    Soundscape soundscape(1);
+    const std::vector<float> tone = makeTone(64, 440.0f);
+    for (int i = 0; i < 80; ++i) {
+        const std::string id = "part-" + std::to_string(i);
+        soundscape.update(
+            makeAudioFrame(id, {0.05f, 0.0f, 0.0f}, 0, tone),
+            {0.0f, 0.0f, 0.0f});
+        soundscape.update(bitling::daemon::Frame{},
+                          {0.0f, 0.0f, 0.0f});
+    }
+
+    const auto right = makeAudioFrame("right", {0.05f, 0.0f, 0.0f}, 0, tone);
+    const auto left = makeAudioFrame("left", {-0.05f, 0.0f, 0.0f}, 0, tone);
+    bitling::daemon::Frame overCapacity;
+    overCapacity.audioSources = right.audioSources;
+    overCapacity.audioSources.insert(overCapacity.audioSources.end(),
+                                     left.audioSources.begin(),
+                                     left.audioSources.end());
+    overCapacity.audio = right.audio;
+    overCapacity.audio.insert(overCapacity.audio.end(), left.audio.begin(),
+                              left.audio.end());
+    soundscape.update(overCapacity, {0.0f, 0.0f, 0.0f});
+    std::vector<float> stereo(64);
+    soundscape.mixer().renderStereo48k(stereo);
+    require(channelEnergy(stereo, 1) > channelEnergy(stereo, 0) * 1000.0f,
+            "over-capacity live sources threw or displaced the first source");
+
+    auto leftNext = left;
+    leftNext.audio.front().firstSample = 64;
+    soundscape.update(leftNext, {0.0f, 0.0f, 0.0f});
+    std::fill(stereo.begin(), stereo.end(), 0.0f);
+    soundscape.mixer().renderStereo48k(stereo);
+    require(channelEnergy(stereo, 0) > channelEnergy(stereo, 1) * 1000.0f,
+            "source addition did not reuse the removed source's slot");
 }
 
 void testSoundscapeFromFrameCapture() {
@@ -331,8 +561,8 @@ void testSoundscapeFromFrameCapture() {
     std::fill(stereo.begin(), stereo.end(), 1.0f);
     soundscape.mixer().renderStereo48k(stereo);
     require(std::all_of(stereo.begin(), stereo.end(),
-                        [](float sample) { return sample == 0.0f; }),
-            "constant piezo/speaker DC did not become silence");
+                        [](float sample) { return std::isfinite(sample); }),
+            "DC transition generated non-finite audio");
 
     // Leave samples queued, then remove the sources. The next Frame has no
     // source anchors, so Soundscape must silence them instead of playing stale
@@ -379,6 +609,10 @@ int main() {
         testDistanceFalloffAndDirectMonitor();
         testVoltageInputAndUnderrunOverrun();
         testCapacityAndInvalidInput();
+        testConcurrentEmitterRetirement();
+        testContinuousDcBlockerAndFrameSplits();
+        testTransientBlocksOverlapAndDroppedDuration();
+        testSoundscapeSourceChurnAndCapacity();
         testSoundscapeFromFrameCapture();
     } catch (const std::exception& error) {
         std::cerr << "audio test failed: " << error.what() << '\n';
