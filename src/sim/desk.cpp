@@ -21,6 +21,7 @@ constexpr float kPullResistance = 100'000.0F;
 constexpr std::size_t kHistoryCapacity = 65'536;
 constexpr std::size_t kAdcFifoCapacity = 4'096;
 constexpr std::size_t kUartFifoCapacity = 256;
+constexpr std::uint32_t kEchoMaxDelaySamples = 2 * kSampleRateHz;
 
 bool isGpio(Pin pin) {
     return static_cast<unsigned>(pin) <=
@@ -52,6 +53,17 @@ unsigned adcChannelCount(Chip chip) {
 
 unsigned dacChannelCount(Chip chip) {
     return chip == Chip::M0 ? 1U : 4U;
+}
+
+std::optional<DebugBreakpoint::Kind> toCpuBreakpointKind(
+    BreakpointKind kind) {
+    switch (kind) {
+    case BreakpointKind::Software:
+        return DebugBreakpoint::Kind::Software;
+    case BreakpointKind::Hardware:
+        return DebugBreakpoint::Kind::Hardware;
+    }
+    return std::nullopt;
 }
 
 bool decodeAdcDacAddress(std::uint32_t addr, unsigned& channel,
@@ -172,6 +184,106 @@ struct UartRuntime {
     std::deque<std::uint8_t> rxQueue;
 };
 
+void advanceUartTx(UartRuntime& uart, std::uint32_t baud,
+                   float& txVoltage) {
+    txVoltage = kSupplyVoltage;
+    if (baud != 0 && uart.startupSamples != 0) {
+        --uart.startupSamples;
+        return;
+    }
+    if (baud == 0) {
+        return;
+    }
+    if (!uart.transmitting && !uart.txQueue.empty()) {
+        uart.txByte = uart.txQueue.front();
+        uart.txQueue.pop_front();
+        uart.transmitting = true;
+        uart.txBit = 0;
+        uart.txFraction = 0;
+    }
+    if (!uart.transmitting) {
+        return;
+    }
+
+    bool high = true;
+    if (uart.txBit == 0) {
+        high = false;
+    } else if (uart.txBit <= 8) {
+        high = ((uart.txByte >> (uart.txBit - 1)) & 1U) != 0;
+    }
+    txVoltage = high ? kSupplyVoltage : 0.0F;
+    uart.txFraction += baud;
+    while (uart.txFraction >= kSampleRateHz) {
+        uart.txFraction -= kSampleRateHz;
+        ++uart.txBit;
+        if (uart.txBit >= 10) {
+            uart.transmitting = false;
+            break;
+        }
+    }
+}
+
+void sampleUartReceiver(UartRuntime& uart, std::uint32_t baud, bool powered,
+                       float rxVoltage,
+                       const std::function<void(std::uint8_t)>* callback = nullptr) {
+    if (!powered || baud == 0) {
+        uart.rxState = UartRuntime::RxState::Idle;
+        uart.rxCountdown = 0;
+        return;
+    }
+    const std::uint32_t samplesPerBit =
+        std::max(1U, (kSampleRateHz + baud / 2U) / baud);
+    const bool high = rxVoltage >= kLogicThreshold;
+    switch (uart.rxState) {
+    case UartRuntime::RxState::Idle:
+        if (!high) {
+            uart.rxState = UartRuntime::RxState::Start;
+            uart.rxCountdown = std::max(1U, samplesPerBit / 2);
+        }
+        break;
+    case UartRuntime::RxState::Start:
+        if (uart.rxCountdown > 1) {
+            --uart.rxCountdown;
+        } else if (high) {
+            uart.rxState = UartRuntime::RxState::Idle;
+        } else {
+            uart.rxState = UartRuntime::RxState::Data;
+            uart.rxCountdown = samplesPerBit;
+            uart.rxByte = 0;
+            uart.rxBit = 0;
+        }
+        break;
+    case UartRuntime::RxState::Data:
+        if (uart.rxCountdown > 1) {
+            --uart.rxCountdown;
+        } else {
+            if (high) {
+                uart.rxByte |= static_cast<std::uint8_t>(1U << uart.rxBit);
+            }
+            ++uart.rxBit;
+            uart.rxCountdown = samplesPerBit;
+            if (uart.rxBit == 8) {
+                uart.rxState = UartRuntime::RxState::Stop;
+            }
+        }
+        break;
+    case UartRuntime::RxState::Stop:
+        if (uart.rxCountdown > 1) {
+            --uart.rxCountdown;
+        } else {
+            if (high) {
+                if (callback && *callback) {
+                    (*callback)(uart.rxByte);
+                } else if (uart.rxQueue.size() < kUartFifoCapacity) {
+                    uart.rxQueue.push_back(uart.rxByte);
+                }
+            }
+            uart.rxState = UartRuntime::RxState::Idle;
+        }
+        break;
+    }
+}
+
 struct SpiCommit {
     std::vector<std::uint8_t> bytes;
     bool faulted = false;
@@ -185,8 +297,11 @@ struct Board {
     Chip chip;
     Cpu cpu;
     bool powered = true;
+    bool halted = false;
     std::uint64_t clockRemainder = 0;
     std::optional<NetFault> electricalFault;
+    std::uint32_t flashDataWord = 0;
+    std::string chronoCellId;
 
     std::uint32_t gpioDirection = 0;
     std::uint32_t gpioOutput = 0;
@@ -264,6 +379,49 @@ struct Pad {
     std::string id;
     PinRef terminal;
     std::string board;
+};
+
+struct Potentiometer {
+    std::string id;
+    PinRef a;
+    PinRef wiper;
+    PinRef b;
+    float resistanceOhms = 10'000.0F;
+    float position = 0.5F;
+};
+
+struct EchoCrystal {
+    std::string id;
+    PinRef input;
+    PinRef output;
+    PinRef delayCv;
+    PinRef feedbackCv;
+    std::vector<float> delayLine;
+    std::size_t writeIndex = 0;
+    std::uint32_t delaySamples = 1;
+    float feedback = 0.0F;
+    float outputVoltage = 0.0F;
+};
+
+struct EntangledPin {
+    std::string id;
+    PinRef terminal;
+    std::string channelId;
+};
+
+struct UartBridge {
+    std::string id;
+    PinRef tx;
+    PinRef rx;
+    std::uint32_t baud = 9'600;
+    UartRuntime uart;
+    std::function<void(std::uint8_t)> rxCallback;
+};
+
+struct ChronoCell {
+    std::string id;
+    std::uint64_t elapsedSeconds = 0;
+    std::uint64_t unixEpochSeconds = 0;
 };
 
 struct Connection {
@@ -372,8 +530,14 @@ struct Desk::Impl final : Mmio {
     std::map<std::string, Oled, std::less<>> oleds;
     std::map<std::string, Button, std::less<>> buttons;
     std::map<std::string, Pad, std::less<>> pads;
+    std::map<std::string, ChronoCell, std::less<>> chronos;
+    std::map<std::string, UartBridge, std::less<>> uartBridges;
+    std::map<std::string, Potentiometer, std::less<>> potentiometers;
+    std::map<std::string, EchoCrystal, std::less<>> echoCrystals;
+    std::map<std::string, EntangledPin, std::less<>> entangledPins;
     std::vector<Connection> connections;
     std::map<PinRef, Pull, PinRefLess> pulls;
+    std::map<PinRef, std::deque<float>, PinRefLess> analogInputs;
     std::map<PinRef, SampleHistory, PinRefLess> histories;
     std::map<PinRef, PinSnapshot, PinRefLess> currentPins;
     std::vector<PinSnapshot*> latchedPinFaults;
@@ -398,6 +562,7 @@ struct Desk::Impl final : Mmio {
     void ensureTopology();
     void driveSample(Board& board, std::size_t sample);
     bool resolveNetwork(std::size_t sample);
+    void processEchoCrystals();
     void runQuantum();
     void runUartSample(Board& board, std::size_t sample,
                        std::size_t& eventCursor, float& txVoltage);
@@ -416,7 +581,12 @@ bool Desk::Impl::hasId(std::string_view id) const {
            leds.find(id) != leds.end() ||
            oleds.find(id) != oleds.end() ||
            buttons.find(id) != buttons.end() ||
-           pads.find(id) != pads.end();
+           pads.find(id) != pads.end() ||
+           chronos.find(id) != chronos.end() ||
+           potentiometers.find(id) != potentiometers.end() ||
+           echoCrystals.find(id) != echoCrystals.end() ||
+           entangledPins.find(id) != entangledPins.end() ||
+           uartBridges.find(id) != uartBridges.end();
 }
 
 void Desk::Impl::validatePin(const PinRef& pin) const {
@@ -450,6 +620,32 @@ void Desk::Impl::validatePin(const PinRef& pin) const {
         }
         throw std::invalid_argument("pad has only an A terminal");
     }
+    if (potentiometers.contains(pin.device)) {
+        if (pin.pin == Pin::A || pin.pin == Pin::Wiper ||
+            pin.pin == Pin::B) {
+            return;
+        }
+        throw std::invalid_argument("potentiometer has A, Wiper, and B pins");
+    }
+    if (echoCrystals.contains(pin.device)) {
+        if (pin.pin == Pin::In || pin.pin == Pin::Out ||
+            pin.pin == Pin::DelayCv || pin.pin == Pin::FeedbackCv) {
+            return;
+        }
+        throw std::invalid_argument("echo crystal pin is not available");
+    }
+    if (entangledPins.contains(pin.device)) {
+        if (pin.pin == Pin::A) {
+            return;
+        }
+        throw std::invalid_argument("entangled pin has only an A terminal");
+    }
+    if (uartBridges.contains(pin.device)) {
+        if (pin.pin == Pin::Tx || pin.pin == Pin::Rx) {
+            return;
+        }
+        throw std::invalid_argument("UART bridge has only Tx and Rx pins");
+    }
     if (resistors.contains(pin.device) || leds.contains(pin.device) ||
         buttons.contains(pin.device)) {
         if (pin.pin == Pin::A || pin.pin == Pin::B) {
@@ -471,7 +667,9 @@ std::vector<PinRef> Desk::Impl::allPins() const {
     std::vector<PinRef> pins;
     pins.reserve(boards.size() * 47 + resistors.size() * 2 +
                  leds.size() * 2 + oleds.size() * 3 + buttons.size() * 2 +
-                 pads.size());
+                 pads.size() + potentiometers.size() * 3 +
+                 echoCrystals.size() * 4 + entangledPins.size() +
+                 uartBridges.size() * 2);
     for (const auto& [id, board] : boards) {
         const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
         for (unsigned pin = 0; pin < gpioCount; ++pin) {
@@ -503,6 +701,28 @@ std::vector<PinRef> Desk::Impl::allPins() const {
         (void)id;
         pins.push_back(pad.terminal);
     }
+    for (const auto& [id, potentiometer] : potentiometers) {
+        (void)id;
+        pins.push_back(potentiometer.a);
+        pins.push_back(potentiometer.wiper);
+        pins.push_back(potentiometer.b);
+    }
+    for (const auto& [id, echo] : echoCrystals) {
+        (void)id;
+        pins.push_back(echo.input);
+        pins.push_back(echo.output);
+        pins.push_back(echo.delayCv);
+        pins.push_back(echo.feedbackCv);
+    }
+    for (const auto& [id, entangled] : entangledPins) {
+        (void)id;
+        pins.push_back(entangled.terminal);
+    }
+    for (const auto& [id, bridge] : uartBridges) {
+        (void)id;
+        pins.push_back(bridge.tx);
+        pins.push_back(bridge.rx);
+    }
     for (const auto& [id, oled] : oleds) {
         (void)oled;
         pins.push_back({id, Pin::Sck});
@@ -518,6 +738,7 @@ void Desk::Impl::ensureHistory(const PinRef& pin) {
 }
 
 void Desk::Impl::clearHardware(Board& board) {
+    board.halted = false;
     board.gpioDirection = 0;
     board.gpioOutput = 0;
     board.gpioEvents.clear();
@@ -587,6 +808,29 @@ void Desk::Impl::buildTopology() {
             sets.join(indexOf.at(button.a), indexOf.at(button.b));
         }
     }
+    std::map<std::string, std::size_t, std::less<>> entangledChannels;
+    for (const auto& [id, pin] : entangledPins) {
+        (void)id;
+        if (pin.channelId.empty()) {
+            continue;
+        }
+        const std::size_t terminal = indexOf.at(pin.terminal);
+        const auto [channel, inserted] =
+            entangledChannels.try_emplace(pin.channelId, terminal);
+        if (!inserted) {
+            sets.join(channel->second, terminal);
+        }
+    }
+    for (const auto& [id, potentiometer] : potentiometers) {
+        (void)id;
+        if (potentiometer.position <= 0.0F) {
+            sets.join(indexOf.at(potentiometer.a),
+                      indexOf.at(potentiometer.wiper));
+        } else if (potentiometer.position >= 1.0F) {
+            sets.join(indexOf.at(potentiometer.wiper),
+                      indexOf.at(potentiometer.b));
+        }
+    }
 
     std::map<std::size_t, std::size_t> groupForRoot;
     Topology next;
@@ -623,6 +867,29 @@ void Desk::Impl::buildTopology() {
             group.pullRhs += conductance * kSupplyVoltage;
         }
     }
+    for (const auto& [id, bridge] : uartBridges) {
+        (void)id;
+        if (pulls.contains(bridge.rx)) {
+            continue;
+        }
+        Group& group = next.groups[next.groupOf.at(bridge.rx)];
+        const double conductance = 1.0 / kPullResistance;
+        group.pullConductance += conductance;
+        group.pullRhs += conductance * kSupplyVoltage;
+    }
+    for (const auto& [id, board] : boards) {
+        if (!board.powered) {
+            continue;
+        }
+        const PinRef rx{id, Pin::Uart0Rx};
+        if (pulls.contains(rx)) {
+            continue;
+        }
+        Group& group = next.groups[next.groupOf.at(rx)];
+        const double conductance = 1.0 / kPullResistance;
+        group.pullConductance += conductance;
+        group.pullRhs += conductance * kSupplyVoltage;
+    }
     for (Connection& connection : connections) {
         if (connection.interboard) {
             next.links.push_back({&connection, next.groupOf.at(connection.a),
@@ -640,6 +907,36 @@ void Desk::Impl::buildTopology() {
                 {a, b, 1.0 / static_cast<double>(resistor.ohms)});
             next.edges[a].push_back({b, nullptr});
             next.edges[b].push_back({a, nullptr});
+        }
+    }
+    for (const auto& [id, potentiometer] : potentiometers) {
+        (void)id;
+        const float position = potentiometer.position;
+        const std::size_t a = next.groupOf.at(potentiometer.a);
+        const std::size_t wiper = next.groupOf.at(potentiometer.wiper);
+        const std::size_t b = next.groupOf.at(potentiometer.b);
+        if (position > 0.0F) {
+            const float ohms = position >= 1.0F
+                                   ? potentiometer.resistanceOhms
+                                   : potentiometer.resistanceOhms * position;
+            if (a != wiper) {
+                const double conductance = 1.0 / static_cast<double>(ohms);
+                next.resistors.push_back({a, wiper, conductance});
+                next.edges[a].push_back({wiper, nullptr});
+                next.edges[wiper].push_back({a, nullptr});
+            }
+        }
+        if (position < 1.0F) {
+            const float ohms = position <= 0.0F
+                                   ? potentiometer.resistanceOhms
+                                   : potentiometer.resistanceOhms *
+                                         (1.0F - position);
+            if (wiper != b) {
+                const double conductance = 1.0 / static_cast<double>(ohms);
+                next.resistors.push_back({wiper, b, conductance});
+                next.edges[wiper].push_back({b, nullptr});
+                next.edges[b].push_back({wiper, nullptr});
+            }
         }
     }
     for (auto& [id, led] : leds) {
@@ -878,6 +1175,32 @@ bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
         value = clockHz(board.chip);
         return true;
     }
+    if (addr == BITLING_SYS_PERSISTENT_WORD) {
+        value = board.flashDataWord;
+        return true;
+    }
+    if (addr == BITLING_EXT_BUS_CHRONO_OFFLINE_SECONDS_LOW ||
+        addr == BITLING_EXT_BUS_CHRONO_OFFLINE_SECONDS_HIGH ||
+        addr == BITLING_EXT_BUS_CHRONO_UNIX_SECONDS_LOW ||
+        addr == BITLING_EXT_BUS_CHRONO_UNIX_SECONDS_HIGH) {
+        std::uint64_t elapsed = 0;
+        std::uint64_t epoch = 0;
+        const auto chrono = chronos.find(board.chronoCellId);
+        if (!board.chronoCellId.empty() && chrono != chronos.end()) {
+            elapsed = chrono->second.elapsedSeconds;
+            epoch = chrono->second.unixEpochSeconds;
+        }
+        if (addr == BITLING_EXT_BUS_CHRONO_OFFLINE_SECONDS_LOW) {
+            value = static_cast<std::uint32_t>(elapsed);
+        } else if (addr == BITLING_EXT_BUS_CHRONO_OFFLINE_SECONDS_HIGH) {
+            value = static_cast<std::uint32_t>(elapsed >> 32);
+        } else if (addr == BITLING_EXT_BUS_CHRONO_UNIX_SECONDS_LOW) {
+            value = static_cast<std::uint32_t>(epoch);
+        } else {
+            value = static_cast<std::uint32_t>(epoch >> 32);
+        }
+        return true;
+    }
     if (addr == BITLING_GPIO_DIRECTION) {
         value = board.gpioDirection & 0xffffU;
         return true;
@@ -976,6 +1299,10 @@ bool Desk::Impl::write(std::uint32_t addr, std::uint32_t value) {
         return false;
     }
     Board& board = *activeBoard;
+    if (addr == BITLING_SYS_PERSISTENT_WORD) {
+        board.flashDataWord = value;
+        return true;
+    }
     if (addr == BITLING_GPIO_DIRECTION || addr == BITLING_GPIO_OUTPUT ||
         addr == BITLING_GPIO_DIRECTION_HIGH ||
         addr == BITLING_GPIO_OUTPUT_HIGH) {
@@ -1081,95 +1408,11 @@ void Desk::Impl::runUartSample(Board& board, std::size_t sample,
                 static_cast<std::uint8_t>(event.value));
         }
     }
-
-    txVoltage = kSupplyVoltage;
-    if (board.uart.baud != 0 && board.uart.startupSamples != 0) {
-        --board.uart.startupSamples;
-    } else if (board.uart.baud != 0) {
-        if (!board.uart.transmitting && !board.uart.txQueue.empty()) {
-            board.uart.txByte = board.uart.txQueue.front();
-            board.uart.txQueue.pop_front();
-            board.uart.transmitting = true;
-            board.uart.txBit = 0;
-            board.uart.txFraction = 0;
-        }
-        if (board.uart.transmitting) {
-            bool high = true;
-            if (board.uart.txBit == 0) {
-                high = false;
-            } else if (board.uart.txBit <= 8) {
-                high = ((board.uart.txByte >> (board.uart.txBit - 1)) & 1U) != 0;
-            }
-            txVoltage = high ? kSupplyVoltage : 0.0F;
-            board.uart.txFraction += board.uart.baud;
-            while (board.uart.txFraction >= kSampleRateHz) {
-                board.uart.txFraction -= kSampleRateHz;
-                ++board.uart.txBit;
-                if (board.uart.txBit >= 10) {
-                    board.uart.transmitting = false;
-                    break;
-                }
-            }
-        }
-    }
-
+    advanceUartTx(board.uart, board.uart.baud, txVoltage);
 }
 
 void Desk::Impl::sampleUartRx(Board& board, float rxVoltage) {
-    if (!board.powered || board.uart.baud == 0) {
-        board.uart.rxState = UartRuntime::RxState::Idle;
-        board.uart.rxCountdown = 0;
-        return;
-    }
-    const std::uint32_t samplesPerBit =
-        std::max(1U, (kSampleRateHz + board.uart.baud / 2U) /
-                         board.uart.baud);
-    const bool high = rxVoltage >= kLogicThreshold;
-    switch (board.uart.rxState) {
-    case UartRuntime::RxState::Idle:
-        if (!high) {
-            board.uart.rxState = UartRuntime::RxState::Start;
-            board.uart.rxCountdown = std::max(1U, samplesPerBit / 2);
-        }
-        break;
-    case UartRuntime::RxState::Start:
-        if (board.uart.rxCountdown > 1) {
-            --board.uart.rxCountdown;
-        } else if (high) {
-            board.uart.rxState = UartRuntime::RxState::Idle;
-        } else {
-            board.uart.rxState = UartRuntime::RxState::Data;
-            board.uart.rxCountdown = samplesPerBit;
-            board.uart.rxByte = 0;
-            board.uart.rxBit = 0;
-        }
-        break;
-    case UartRuntime::RxState::Data:
-        if (board.uart.rxCountdown > 1) {
-            --board.uart.rxCountdown;
-        } else {
-            if (high) {
-                board.uart.rxByte |=
-                    static_cast<std::uint8_t>(1U << board.uart.rxBit);
-            }
-            ++board.uart.rxBit;
-            board.uart.rxCountdown = samplesPerBit;
-            if (board.uart.rxBit == 8) {
-                board.uart.rxState = UartRuntime::RxState::Stop;
-            }
-        }
-        break;
-    case UartRuntime::RxState::Stop:
-        if (board.uart.rxCountdown > 1) {
-            --board.uart.rxCountdown;
-        } else {
-            if (high && board.uart.rxQueue.size() < kUartFifoCapacity) {
-                board.uart.rxQueue.push_back(board.uart.rxByte);
-            }
-            board.uart.rxState = UartRuntime::RxState::Idle;
-        }
-        break;
-    }
+    sampleUartReceiver(board.uart, board.uart.baud, board.powered, rxVoltage);
 }
 
 bool Desk::Impl::spiWired(const Board& board, const Oled& oled) const {
@@ -1320,12 +1563,39 @@ bool Desk::Impl::resolveNetwork(std::size_t sample) {
     return conflict;
 }
 
+void Desk::Impl::processEchoCrystals() {
+    const std::size_t capacity = kEchoMaxDelaySamples + 1U;
+    for (auto& [id, echo] : echoCrystals) {
+        (void)id;
+        const auto voltage = [this](const PinRef& pin) {
+            return topology.groups[topology.groupOf.at(pin)].result.voltage;
+        };
+        const float delayCv = voltage(echo.delayCv);
+        const float feedbackCv = voltage(echo.feedbackCv);
+        const auto requestedDelay = static_cast<std::uint32_t>(
+            std::lround(clampVoltage(delayCv) / kSupplyVoltage *
+                        static_cast<float>(kEchoMaxDelaySamples)));
+        echo.delaySamples =
+            std::clamp(requestedDelay, 1U, kEchoMaxDelaySamples);
+        echo.feedback =
+            std::clamp(clampVoltage(feedbackCv) / kSupplyVoltage * 0.95F,
+                       0.0F, 0.95F);
+        const float input = voltage(echo.input);
+        echo.delayLine[echo.writeIndex] =
+            clampVoltage(input + echo.outputVoltage * echo.feedback);
+        echo.writeIndex = (echo.writeIndex + 1U) % capacity;
+        const std::size_t readIndex =
+            (echo.writeIndex + capacity - echo.delaySamples) % capacity;
+        echo.outputVoltage = echo.delayLine[readIndex];
+    }
+}
+
 void Desk::Impl::runQuantum() {
     ensureTopology();
     const auto uartIdleHigh = [this](std::size_t group) {
         const auto& members = topology.members[group];
         return std::any_of(members.begin(), members.end(), [](const PinRef& pin) {
-            return pin.pin == Pin::Uart0Tx;
+            return pin.pin == Pin::Uart0Tx || pin.pin == Pin::Tx;
         });
     };
     for (DelayedLink& link : topology.links) {
@@ -1341,14 +1611,10 @@ void Desk::Impl::runQuantum() {
     }
     for (auto& [id, board] : boards) {
         (void)id;
-        board.gpioEvents.clear();
-        board.uartEvents.clear();
-        board.spiActivity.clear();
-        board.spiCommits.clear();
         board.sampleGpio = {0, board.gpioDirection, board.gpioOutput};
         board.gpioCursor = 0;
         board.uartCursor = 0;
-        if (!board.powered) {
+        if (!board.powered || board.halted) {
             continue;
         }
         // GPIO reads during the compute phase all see the previous sample.
@@ -1365,6 +1631,9 @@ void Desk::Impl::runQuantum() {
         activeBoard = &board;
         board.cpu.run(budget, *this);
         activeBoard = nullptr;
+        if (board.cpu.debugBreakpointHit()) {
+            board.halted = true;
+        }
     }
 
     for (std::size_t sample = 0; sample < kSamplesPerQuantum; ++sample) {
@@ -1372,6 +1641,31 @@ void Desk::Impl::runQuantum() {
         for (auto& [id, board] : boards) {
             (void)id;
             driveSample(board, sample);
+        }
+        for (auto& [id, bridge] : uartBridges) {
+            (void)id;
+            float voltage = kSupplyVoltage;
+            advanceUartTx(bridge.uart, bridge.baud, voltage);
+            localDrivers[topology.groupOf.at(bridge.tx)].add(voltage);
+        }
+        for (auto input = analogInputs.begin(); input != analogInputs.end();) {
+            auto& samples = input->second;
+            if (samples.empty()) {
+                input = analogInputs.erase(input);
+                continue;
+            }
+            localDrivers[topology.groupOf.at(input->first)].add(samples.front());
+            samples.pop_front();
+            if (samples.empty()) {
+                input = analogInputs.erase(input);
+            } else {
+                ++input;
+            }
+        }
+        for (const auto& [id, echo] : echoCrystals) {
+            (void)id;
+            localDrivers[topology.groupOf.at(echo.output)].add(
+                echo.outputVoltage);
         }
 
         bool conflict;
@@ -1399,6 +1693,14 @@ void Desk::Impl::runQuantum() {
             *pin.snapshot = result;
             pin.history->push(result.voltage);
         }
+        for (auto& [id, bridge] : uartBridges) {
+            (void)id;
+            const float rxVoltage =
+                topology.groups[topology.groupOf.at(bridge.rx)].result.voltage;
+            sampleUartReceiver(bridge.uart, bridge.baud, true, rxVoltage,
+                               &bridge.rxCallback);
+        }
+        processEchoCrystals();
         if (conflict) {
             latchElectricalFaults();
         }
@@ -1439,6 +1741,13 @@ void Desk::Impl::runQuantum() {
     }
 
     commitSpiBursts();
+    for (auto& [id, board] : boards) {
+        (void)id;
+        board.gpioEvents.clear();
+        board.uartEvents.clear();
+        board.spiActivity.clear();
+        board.spiCommits.clear();
+    }
 }
 
 Desk::Desk() : impl_(std::make_unique<Impl>()) {}
@@ -1495,6 +1804,249 @@ void Desk::setPowered(std::string_view boardId, bool powered) {
     }
     board.powered = powered;
     impl_->resetBoard(board);
+    impl_->topologyDirty = true;
+}
+
+std::uint32_t Desk::flashDataWord(std::string_view boardId) const {
+    const auto found = impl_->boards.find(boardId);
+    if (found == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    return found->second.flashDataWord;
+}
+
+void Desk::setFlashDataWord(std::string_view boardId, std::uint32_t value) {
+    const auto found = impl_->boards.find(boardId);
+    if (found == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    found->second.flashDataWord = value;
+}
+
+std::string Desk::addUartBridge(std::string id, std::uint32_t baudHz) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    if (baudHz == 0 || baudHz > kSampleRateHz) {
+        throw std::invalid_argument("UART bridge baud must be in (0,96k]");
+    }
+    const std::string result = id;
+    UartBridge bridge;
+    bridge.id = id;
+    bridge.tx = {id, Pin::Tx};
+    bridge.rx = {id, Pin::Rx};
+    bridge.baud = baudHz;
+    bridge.uart.baud = baudHz;
+    bridge.uart.startupSamples = 10;
+    impl_->uartBridges.emplace(id, std::move(bridge));
+    impl_->ensureHistory({id, Pin::Tx});
+    impl_->ensureHistory({id, Pin::Rx});
+    impl_->topologyDirty = true;
+    return result;
+}
+
+bool Desk::enqueueUartBridgeTx(std::string_view id, std::uint8_t byte) {
+    const auto bridge = impl_->uartBridges.find(id);
+    if (bridge == impl_->uartBridges.end()) {
+        return false;
+    }
+    auto& uart = bridge->second.uart;
+    const std::size_t pending =
+        uart.txQueue.size() + (uart.transmitting ? 1U : 0U);
+    if (pending >= kUartFifoCapacity) {
+        return false;
+    }
+    uart.txQueue.push_back(byte);
+    return true;
+}
+
+void Desk::setUartBridgeRxCallback(
+    std::string_view id, std::function<void(std::uint8_t)> callback) {
+    const auto bridge = impl_->uartBridges.find(id);
+    if (bridge == impl_->uartBridges.end()) {
+        throw std::out_of_range("unknown UART bridge: " + std::string(id));
+    }
+    auto& uart = bridge->second.uart;
+    bridge->second.rxCallback = std::move(callback);
+    while (bridge->second.rxCallback && !uart.rxQueue.empty()) {
+        bridge->second.rxCallback(uart.rxQueue.front());
+        uart.rxQueue.pop_front();
+    }
+}
+
+std::string Desk::addChronoCell(std::string id,
+                                std::uint64_t initialElapsedSeconds,
+                                std::uint64_t initialUnixEpochSeconds) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    const std::string result = id;
+    impl_->chronos.emplace(
+        std::move(id),
+        ChronoCell{result, initialElapsedSeconds, initialUnixEpochSeconds});
+    return result;
+}
+
+void Desk::attachChronoCell(std::string_view boardId,
+                            std::string_view chronoId) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    if (!impl_->chronos.contains(chronoId)) {
+        throw std::out_of_range("unknown chrono cell: " + std::string(chronoId));
+    }
+    board->second.chronoCellId = chronoId;
+}
+
+void Desk::setChronoTime(std::string_view id,
+                         std::uint64_t elapsedSeconds,
+                         std::uint64_t unixEpochSeconds) {
+    const auto chrono = impl_->chronos.find(id);
+    if (chrono == impl_->chronos.end()) {
+        throw std::out_of_range("unknown chrono cell: " + std::string(id));
+    }
+    chrono->second.elapsedSeconds = elapsedSeconds;
+    chrono->second.unixEpochSeconds = unixEpochSeconds;
+}
+
+std::uint64_t Desk::chronoSeconds(std::string_view id) const {
+    const auto chrono = impl_->chronos.find(id);
+    if (chrono == impl_->chronos.end()) {
+        throw std::out_of_range("unknown chrono cell: " + std::string(id));
+    }
+    return chrono->second.elapsedSeconds;
+}
+
+std::uint64_t Desk::chronoUnixSeconds(std::string_view id) const {
+    const auto chrono = impl_->chronos.find(id);
+    if (chrono == impl_->chronos.end()) {
+        throw std::out_of_range("unknown chrono cell: " + std::string(id));
+    }
+    return chrono->second.unixEpochSeconds;
+}
+
+ChronoSnapshot Desk::chrono(std::string_view id) const {
+    const auto chrono = impl_->chronos.find(id);
+    if (chrono == impl_->chronos.end()) {
+        throw std::out_of_range("unknown chrono cell: " + std::string(id));
+    }
+    return {chrono->second.id, chrono->second.elapsedSeconds,
+            chrono->second.unixEpochSeconds};
+}
+
+std::size_t Desk::debugRegisterCount(std::string_view boardId) const {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    return board->second.cpu.debugRegisterCount();
+}
+
+bool Desk::readDebugRegisters(
+    std::string_view boardId, std::span<std::uint32_t> registers) const {
+    const auto board = impl_->boards.find(boardId);
+    return board != impl_->boards.end() &&
+           board->second.cpu.readDebugRegisters(registers);
+}
+
+bool Desk::writeDebugRegisters(
+    std::string_view boardId,
+    std::span<const std::uint32_t> registers) {
+    const auto board = impl_->boards.find(boardId);
+    return board != impl_->boards.end() &&
+           board->second.cpu.writeDebugRegisters(registers);
+}
+
+std::optional<DebugBreakpoint> Desk::debugBreakpointHit(
+    std::string_view boardId) const {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        return std::nullopt;
+    }
+    return board->second.cpu.debugBreakpointHit();
+}
+
+bool Desk::readPhysical(std::string_view boardId, std::uint32_t address,
+                        std::span<std::uint8_t> bytes) const {
+    const auto board = impl_->boards.find(boardId);
+    return board != impl_->boards.end() &&
+           board->second.cpu.readDebugMemory(address, bytes);
+}
+
+bool Desk::writePhysical(std::string_view boardId, std::uint32_t address,
+                         std::span<const std::uint8_t> bytes) {
+    const auto board = impl_->boards.find(boardId);
+    return board != impl_->boards.end() &&
+           board->second.cpu.writeDebugMemory(address, bytes);
+}
+
+void Desk::debugStep(std::string_view boardId) {
+    const auto found = impl_->boards.find(boardId);
+    if (found == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    Board& board = found->second;
+    if (!board.powered) {
+        throw std::logic_error("cannot debug-step a powered-off board");
+    }
+    board.halted = true;
+    board.runCycleBase = board.cpu.cycles();
+    board.runBudget = 0;
+    impl_->activeBoard = &board;
+    board.cpu.debugStep(*impl_);
+    impl_->activeBoard = nullptr;
+}
+
+bool Desk::setBreakpoint(std::string_view boardId, std::uint32_t address,
+                         BreakpointKind kind, std::uint32_t length) {
+    const auto board = impl_->boards.find(boardId);
+    const auto cpuKind = toCpuBreakpointKind(kind);
+    if (board == impl_->boards.end() || !cpuKind) {
+        return false;
+    }
+    return board->second.cpu.addDebugBreakpoint({*cpuKind, address, length});
+}
+
+bool Desk::removeBreakpoint(std::string_view boardId,
+                            std::uint32_t address, BreakpointKind kind,
+                            std::uint32_t length) {
+    const auto board = impl_->boards.find(boardId);
+    const auto cpuKind = toCpuBreakpointKind(kind);
+    if (board == impl_->boards.end() || !cpuKind) {
+        return false;
+    }
+    return board->second.cpu.removeDebugBreakpoint(
+        {*cpuKind, address, length});
+}
+
+void Desk::clearBreakpoints(std::string_view boardId) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    board->second.cpu.clearDebugBreakpoints();
+}
+
+void Desk::halt(std::string_view boardId) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    board->second.halted = true;
+}
+
+void Desk::resume(std::string_view boardId) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    board->second.halted = false;
+}
+
+bool Desk::isHalted(std::string_view boardId) const {
+    const auto board = impl_->boards.find(boardId);
+    return board != impl_->boards.end() && board->second.halted;
 }
 
 std::string Desk::addResistor(std::string id, float ohms) {
@@ -1573,18 +2125,112 @@ std::string Desk::addPad(std::string id, std::string boardId) {
     return result;
 }
 
+std::string Desk::addPotentiometer(std::string id, float resistanceOhms) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    if (!std::isfinite(resistanceOhms) || resistanceOhms <= 0.0F) {
+        throw std::invalid_argument("potentiometer resistance must be positive");
+    }
+    const std::string result = id;
+    Potentiometer pot{id,
+                      {id, Pin::A},
+                      {id, Pin::Wiper},
+                      {id, Pin::B},
+                      resistanceOhms,
+                      0.5F};
+    impl_->potentiometers.emplace(id, std::move(pot));
+    impl_->ensureHistory({id, Pin::A});
+    impl_->ensureHistory({id, Pin::Wiper});
+    impl_->ensureHistory({id, Pin::B});
+    impl_->topologyDirty = true;
+    return result;
+}
+
+void Desk::setPotentiometer(std::string_view id, float position) {
+    if (!std::isfinite(position) || position < 0.0F || position > 1.0F) {
+        throw std::invalid_argument("potentiometer position must be in [0,1]");
+    }
+    const auto pot = impl_->potentiometers.find(id);
+    if (pot == impl_->potentiometers.end()) {
+        throw std::out_of_range("unknown potentiometer: " + std::string(id));
+    }
+    pot->second.position = position;
+    impl_->clearLatchedFaults();
+    impl_->topologyDirty = true;
+}
+
+std::string Desk::addEchoCrystal(std::string id) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    const std::string result = id;
+    EchoCrystal echo;
+    echo.id = id;
+    echo.input = {id, Pin::In};
+    echo.output = {id, Pin::Out};
+    echo.delayCv = {id, Pin::DelayCv};
+    echo.feedbackCv = {id, Pin::FeedbackCv};
+    echo.delayLine.assign(kEchoMaxDelaySamples + 1U, 0.0F);
+    impl_->echoCrystals.emplace(id, std::move(echo));
+    impl_->ensureHistory({id, Pin::In});
+    impl_->ensureHistory({id, Pin::Out});
+    impl_->ensureHistory({id, Pin::DelayCv});
+    impl_->ensureHistory({id, Pin::FeedbackCv});
+    impl_->topologyDirty = true;
+    return result;
+}
+
+std::string Desk::addEntangledPin(std::string id, std::string channelId) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    const std::string result = id;
+    const PinRef terminal{id, Pin::A};
+    impl_->entangledPins.emplace(
+        id, EntangledPin{id, terminal, std::move(channelId)});
+    impl_->ensureHistory(terminal);
+    impl_->topologyDirty = true;
+    return result;
+}
+
+void Desk::setEntangledChannel(std::string_view id, std::string channelId) {
+    const auto pin = impl_->entangledPins.find(id);
+    if (pin == impl_->entangledPins.end()) {
+        throw std::out_of_range("unknown entangled pin: " + std::string(id));
+    }
+    if (pin->second.channelId != channelId) {
+        impl_->clearLatchedFaults();
+        pin->second.channelId = std::move(channelId);
+        impl_->topologyDirty = true;
+    }
+}
+
 void Desk::removeComponent(std::string_view id) {
     const std::string key(id);
     const bool removed = impl_->resistors.erase(key) + impl_->leds.erase(key) +
                         impl_->oleds.erase(key) + impl_->buttons.erase(key) +
-                        impl_->pads.erase(key) != 0;
+                        impl_->pads.erase(key) + impl_->chronos.erase(key) +
+                        impl_->potentiometers.erase(key) +
+                        impl_->echoCrystals.erase(key) +
+                        impl_->entangledPins.erase(key) +
+                        impl_->uartBridges.erase(key) != 0;
     if (!removed) {
         throw std::out_of_range("unknown component: " + key);
+    }
+    for (auto& [boardId, board] : impl_->boards) {
+        (void)boardId;
+        if (board.chronoCellId == key) {
+            board.chronoCellId.clear();
+        }
     }
     std::erase_if(impl_->connections, [&key](const Connection& connection) {
         return connection.a.device == key || connection.b.device == key;
     });
     std::erase_if(impl_->pulls, [&key](const auto& entry) {
+        return entry.first.device == key;
+    });
+    std::erase_if(impl_->analogInputs, [&key](const auto& entry) {
         return entry.first.device == key;
     });
     impl_->clearLatchedFaults();
@@ -1613,7 +2259,13 @@ void addConnection(DeskImpl& impl, PinRef a, PinRef b, ConnectionKind kind) {
             return pin.device;
         }
         const auto pad = impl.pads.find(pin.device);
-        return pad == impl.pads.end() ? std::string{} : pad->second.board;
+        if (pad != impl.pads.end()) {
+            return pad->second.board;
+        }
+        if (impl.uartBridges.contains(pin.device)) {
+            return std::string("host:") + pin.device;
+        }
+        return std::string{};
     };
     const std::string ownerA = ownerBoard(a);
     const std::string ownerB = ownerBoard(b);
@@ -1710,7 +2362,25 @@ void Desk::setPull(const PinRef& pin, Pull pull) {
     } else {
         impl_->pulls[pin] = pull;
     }
+    impl_->clearLatchedFaults();
     impl_->topologyDirty = true;
+}
+
+void Desk::queueAnalogSamples(const PinRef& pin,
+                              std::span<const float> samples) {
+    impl_->validatePin(pin);
+    if (samples.empty()) {
+        return;
+    }
+    for (float sample : samples) {
+        if (!std::isfinite(sample)) {
+            throw std::invalid_argument("analog input sample must be finite");
+        }
+    }
+    auto& input = impl_->analogInputs[pin];
+    for (float sample : samples) {
+        input.push_back(clampVoltage(sample));
+    }
 }
 
 void Desk::step(std::uint32_t quanta) {
@@ -1728,6 +2398,7 @@ BoardSnapshot Desk::board(std::string_view id) const {
     return {board.id,
             board.chip,
             board.powered,
+            board.halted,
             board.cpu.cycles(),
             board.cpu.pc(),
             board.cpu.fault(),
@@ -1763,6 +2434,35 @@ ButtonSnapshot Desk::button(std::string_view id) const {
         throw std::out_of_range("unknown button: " + std::string(id));
     }
     return {found->second.id, found->second.pressed};
+}
+
+PotentiometerSnapshot Desk::potentiometer(std::string_view id) const {
+    const auto found = impl_->potentiometers.find(id);
+    if (found == impl_->potentiometers.end()) {
+        throw std::out_of_range("unknown potentiometer: " + std::string(id));
+    }
+    impl_->ensureTopology();
+    return {found->second.id, found->second.position,
+            inspect(found->second.wiper).voltage};
+}
+
+EchoCrystalSnapshot Desk::echoCrystal(std::string_view id) const {
+    const auto found = impl_->echoCrystals.find(id);
+    if (found == impl_->echoCrystals.end()) {
+        throw std::out_of_range("unknown echo crystal: " + std::string(id));
+    }
+    return {found->second.id, found->second.delaySamples,
+            found->second.feedback, found->second.outputVoltage};
+}
+
+EntangledPinSnapshot Desk::entangledPin(std::string_view id) const {
+    const auto found = impl_->entangledPins.find(id);
+    if (found == impl_->entangledPins.end()) {
+        throw std::out_of_range("unknown entangled pin: " + std::string(id));
+    }
+    impl_->ensureTopology();
+    return {found->second.id, found->second.channelId,
+            inspect(found->second.terminal).voltage};
 }
 
 PinSnapshot Desk::inspect(const PinRef& pin) const {

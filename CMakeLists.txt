@@ -29,6 +29,12 @@ if(BUILD_TESTING)
     target_compile_options(bitling_desk_tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME desk COMMAND bitling_desk_tests)
 
+    add_executable(bitling_fantasy_tests tests/fantasy.cpp)
+    target_link_libraries(bitling_fantasy_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_fantasy_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME fantasy COMMAND bitling_fantasy_tests)
+
     add_executable(bitling_m0_tests tests/m0_e2e.cpp)
     target_link_libraries(bitling_m0_tests PRIVATE bitling_sim)
     target_compile_options(bitling_m0_tests PRIVATE -Wall -Wextra -Wpedantic)

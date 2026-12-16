@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -69,9 +70,16 @@ enum class Pin : std::uint8_t {
     Vcc,
     A,
     B,
+    Wiper,
     Sck,
     Mosi,
     Cs,
+    In,
+    Out,
+    DelayCv,
+    FeedbackCv,
+    Tx,
+    Rx,
 };
 
 struct PinRef {
@@ -90,6 +98,7 @@ struct BoardSnapshot {
     std::string id;
     Chip chip = Chip::M0;
     bool powered = true;
+    bool halted = false;
     std::uint64_t cycles = 0;
     std::uint32_t pc = 0;
     std::optional<std::uint32_t> cpu_fault;
@@ -143,6 +152,33 @@ struct ButtonSnapshot {
     bool pressed = false;
 };
 
+struct ChronoSnapshot {
+    std::string id;
+    std::uint64_t elapsed_seconds = 0;
+    std::uint64_t unix_epoch_seconds = 0;
+};
+
+struct PotentiometerSnapshot {
+    std::string id;
+    float position = 0.5F;
+    float voltage = 0.0F;
+};
+
+struct EchoCrystalSnapshot {
+    std::string id;
+    std::uint32_t delay_samples = 0;
+    float feedback = 0.0F;
+    float output_voltage = 0.0F;
+};
+
+struct EntangledPinSnapshot {
+    std::string id;
+    std::string channel_id;
+    float voltage = 0.0F;
+};
+
+enum class BreakpointKind : std::uint8_t { Software, Hardware };
+
 // Deterministic, headless simulation commands and value-only inspection.
 class Desk {
 public:
@@ -157,6 +193,46 @@ public:
     void flash(std::string_view board, std::span<const std::uint8_t> image);
     void reset(std::string_view board);
     void setPowered(std::string_view board, bool powered);
+    std::uint32_t flashDataWord(std::string_view board) const;
+    void setFlashDataWord(std::string_view board, std::uint32_t value);
+
+    // A wireable host UART: Pin::Tx drives the net; Pin::Rx decodes the net.
+    // TX bytes are serialized; RX callback runs during step() after a complete
+    // byte. Keep it nonblocking and do not mutate Desk from the callback.
+    std::string addUartBridge(std::string id, std::uint32_t baud_hz = 9'600);
+    bool enqueueUartBridgeTx(std::string_view id, std::uint8_t byte);
+    void setUartBridgeRxCallback(
+        std::string_view id, std::function<void(std::uint8_t)> callback);
+
+    std::string addChronoCell(std::string id,
+                              std::uint64_t initial_elapsed_seconds = 0,
+                              std::uint64_t initial_unix_epoch_seconds = 0);
+    void attachChronoCell(std::string_view board, std::string_view id);
+    void setChronoTime(std::string_view id, std::uint64_t elapsed_seconds,
+                       std::uint64_t unix_epoch_seconds);
+    std::uint64_t chronoSeconds(std::string_view id) const;
+    std::uint64_t chronoUnixSeconds(std::string_view id) const;
+
+    std::size_t debugRegisterCount(std::string_view board) const;
+    bool readDebugRegisters(std::string_view board,
+                            std::span<std::uint32_t> registers) const;
+    bool writeDebugRegisters(std::string_view board,
+                             std::span<const std::uint32_t> registers);
+    std::optional<DebugBreakpoint> debugBreakpointHit(
+        std::string_view board) const;
+    bool readPhysical(std::string_view board, std::uint32_t address,
+                      std::span<std::uint8_t> bytes) const;
+    bool writePhysical(std::string_view board, std::uint32_t address,
+                       std::span<const std::uint8_t> bytes);
+    void debugStep(std::string_view board);
+    bool setBreakpoint(std::string_view board, std::uint32_t address,
+                       BreakpointKind kind, std::uint32_t length = 4);
+    bool removeBreakpoint(std::string_view board, std::uint32_t address,
+                          BreakpointKind kind, std::uint32_t length = 4);
+    void clearBreakpoints(std::string_view board);
+    void halt(std::string_view board);
+    void resume(std::string_view board);
+    bool isHalted(std::string_view board) const;
 
     std::string addResistor(std::string id, float ohms);
     std::string addLed(std::string id, float forward_voltage = 2.0F,
@@ -164,6 +240,12 @@ public:
     std::string addOled(std::string id);
     std::string addButton(std::string id);
     std::string addPad(std::string id, std::string board = {});
+    std::string addPotentiometer(std::string id,
+                                 float resistance_ohms = 10'000.0F);
+    void setPotentiometer(std::string_view id, float position);
+    std::string addEchoCrystal(std::string id);
+    std::string addEntangledPin(std::string id, std::string channel_id);
+    void setEntangledChannel(std::string_view id, std::string channel_id);
     void removeComponent(std::string_view id);
 
     // Wires and solder joints are different editable connections; both are
@@ -176,6 +258,10 @@ public:
     void pressButton(std::string_view id);
     void releaseButton(std::string_view id);
     void setPull(const PinRef& pin, Pull pull);
+    // Queue a strong host input; each sample enters the normal net resolver at
+    // 96 kHz and is consumed by the next corresponding simulation sample.
+    void queueAnalogSamples(const PinRef& pin,
+                            std::span<const float> samples);
 
     // Advances exactly `quanta` blocks, each containing 64 samples at 96 kHz.
     void step(std::uint32_t quanta = 1);
@@ -184,6 +270,10 @@ public:
     LedSnapshot led(std::string_view id) const;
     OledSnapshot oled(std::string_view id) const;
     ButtonSnapshot button(std::string_view id) const;
+    ChronoSnapshot chrono(std::string_view id) const;
+    PotentiometerSnapshot potentiometer(std::string_view id) const;
+    EchoCrystalSnapshot echoCrystal(std::string_view id) const;
+    EntangledPinSnapshot entangledPin(std::string_view id) const;
     PinSnapshot inspect(const PinRef& pin) const;
     NetSnapshot inspectNet(const PinRef& pin) const;
     std::vector<ConnectionSnapshot> connections() const;
