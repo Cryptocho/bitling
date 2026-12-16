@@ -1,0 +1,12 @@
+{
+  "id": "iron",
+  "mesh": "iron.glb",
+  "pins": [],
+  "anchors": {
+    "iron_tip": [
+      0,
+      0,
+      0
+    ]
+  }
+}

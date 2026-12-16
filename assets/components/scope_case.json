@@ -1,0 +1,32 @@
+{
+  "id": "scope_case",
+  "mesh": "scope_case.glb",
+  "pins": [],
+  "anchors": {
+    "board_mount": [
+      0,
+      0,
+      0
+    ],
+    "cutout_display_0": [
+      0,
+      0.11,
+      -0.0508
+    ],
+    "cutout_port_0": [
+      -0.1905,
+      0.11,
+      0.1143
+    ],
+    "cutout_ctrl_0": [
+      0.1397,
+      0.11,
+      0.1143
+    ],
+    "cutout_led_0": [
+      0.2286,
+      0.11,
+      0.1143
+    ]
+  }
+}

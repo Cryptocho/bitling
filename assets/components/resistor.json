@@ -1,0 +1,20 @@
+{
+  "id": "resistor",
+  "mesh": "resistor.glb",
+  "pins": [
+    "pin_0",
+    "pin_1"
+  ],
+  "anchors": {
+    "pin_0": [
+      -0.0508,
+      0,
+      0
+    ],
+    "pin_1": [
+      0.0508,
+      0,
+      0
+    ]
+  }
+}

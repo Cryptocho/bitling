@@ -48,3 +48,16 @@ if(BUILD_TESTING)
             "${PROJECT_BINARY_DIR}/firmware/uart.elf"
             "${PROJECT_BINARY_DIR}/firmware/scope.elf")
 endif()
+
+option(BITLING_BUILD_WORKBENCH "Build the optional Wyrm workbench" OFF)
+set(BITLING_WYRM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../wyrm" CACHE PATH
+    "Path to the Wyrm checkout")
+
+if(BITLING_BUILD_WORKBENCH)
+    set(WYRM_MODULES "platform;render2d;render3d;assets;ui;imgui;audio")
+    set(BITLING_COMPONENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/components")
+    add_subdirectory("${BITLING_WYRM_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/wyrm"
+                     EXCLUDE_FROM_ALL)
+    add_subdirectory(src/workbench)
+endif()
