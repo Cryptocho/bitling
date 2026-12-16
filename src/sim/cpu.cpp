@@ -285,6 +285,9 @@ struct Cpu::Impl {
     std::uint32_t fflags = 0;
     std::uint32_t frm = 0;
     std::optional<std::uint32_t> lastFault;
+    std::vector<DebugBreakpoint> debugBreakpoints;
+    std::optional<DebugBreakpoint> hitBreakpoint;
+    std::optional<std::uint32_t> skipBreakpointPc;
     bool loaded = false;
 
     bool isDsp() const { return chip == Chip::DSP1; }
@@ -310,6 +313,8 @@ struct Cpu::Impl {
         fflags = 0;
         frm = 0;
         lastFault.reset();
+        hitBreakpoint.reset();
+        skipBreakpointPc.reset();
         if (loaded) {
             pc = entryPoint;
         }
@@ -915,6 +920,61 @@ struct Cpu::Impl {
         }
     }
 
+    std::optional<DebugBreakpoint> breakpointAt(std::uint32_t address) const {
+        for (const auto& breakpoint : debugBreakpoints) {
+            if (breakpoint.address == address) return breakpoint;
+        }
+        return std::nullopt;
+    }
+
+    void run(std::uint32_t budget, Mmio& io) {
+        if (debugBreakpoints.empty()) {
+            for (std::uint32_t i = 0; i < budget; ++i) {
+                ++cycleCount;
+                step(io);
+            }
+            return;
+        }
+
+        for (std::uint32_t i = 0; i < budget; ++i) {
+            bool bypass = false;
+            if (skipBreakpointPc) {
+                bypass = *skipBreakpointPc == pc;
+                skipBreakpointPc.reset();
+                hitBreakpoint.reset();
+            }
+            if (!bypass) {
+                if (const auto breakpoint = breakpointAt(pc)) {
+                    hitBreakpoint = breakpoint;
+                    skipBreakpointPc = pc;
+                    return;
+                }
+            }
+
+            ++cycleCount;
+            step(io);
+
+            if (const auto breakpoint = breakpointAt(pc)) {
+                hitBreakpoint = breakpoint;
+                skipBreakpointPc = pc;
+                return;
+            }
+        }
+    }
+
+    void debugStep(Mmio& io) {
+        hitBreakpoint.reset();
+        skipBreakpointPc.reset();
+        ++cycleCount;
+        step(io);
+        if (!debugBreakpoints.empty()) {
+            if (const auto breakpoint = breakpointAt(pc)) {
+                hitBreakpoint = breakpoint;
+                skipBreakpointPc = pc;
+            }
+        }
+    }
+
     std::uint32_t readPublicCsr(std::uint16_t address) const {
         if (!csrExists(address)) throw std::out_of_range("unsupported Bitling CPU CSR");
         return readCsr(address);
@@ -1035,10 +1095,7 @@ void Cpu::flash(std::span<const std::uint8_t> image) {
 void Cpu::reset() { impl_->reset(); }
 
 void Cpu::run(std::uint32_t cycles, Mmio& io) {
-    for (std::uint32_t i = 0; i < cycles; ++i) {
-        ++impl_->cycleCount;
-        impl_->step(io);
-    }
+    impl_->run(cycles, io);
 }
 
 std::uint64_t Cpu::cycles() const { return impl_->cycleCount; }
@@ -1056,5 +1113,141 @@ std::uint32_t Cpu::freg(std::size_t index) const {
 }
 
 std::uint32_t Cpu::csr(std::uint16_t address) const { return impl_->readPublicCsr(address); }
+
+std::size_t Cpu::debugRegisterCount() const noexcept {
+    return impl_->isDsp() ? 68u : 33u;
+}
+
+bool Cpu::readDebugRegisters(std::span<std::uint32_t> registers) const {
+    if (registers.size() != debugRegisterCount()) return false;
+    std::copy(impl_->x.begin(), impl_->x.end(), registers.begin());
+    registers[0] = 0;
+    registers[32] = impl_->pc;
+    if (impl_->isDsp()) {
+        std::copy(impl_->f.begin(), impl_->f.end(), registers.begin() + 33);
+        registers[65] = impl_->fflags;
+        registers[66] = impl_->frm;
+        registers[67] = (impl_->frm << 5) | impl_->fflags;
+    }
+    return true;
+}
+
+bool Cpu::writeDebugRegisters(std::span<const std::uint32_t> registers) {
+    if (registers.size() != debugRegisterCount()) return false;
+
+    std::uint32_t newFflags = impl_->fflags;
+    std::uint32_t newFrm = impl_->frm;
+    if (impl_->isDsp()) {
+        const std::uint32_t requestedFflags = registers[65] & kFflagMask;
+        const std::uint32_t requestedFrm = registers[66] & 7u;
+        const std::uint32_t requestedFcsr = registers[67] & 0xffu;
+        const std::uint32_t oldFcsr = (impl_->frm << 5) | impl_->fflags;
+        const bool flagsChanged = requestedFflags != impl_->fflags;
+        const bool frmChanged = requestedFrm != impl_->frm;
+        const bool fcsrChanged = requestedFcsr != oldFcsr;
+        const bool aliasesAgree = requestedFcsr == ((requestedFrm << 5) | requestedFflags);
+
+        if (aliasesAgree || !fcsrChanged) {
+            newFflags = requestedFflags;
+            newFrm = requestedFrm;
+        } else if (!flagsChanged && !frmChanged) {
+            newFflags = requestedFcsr & kFflagMask;
+            newFrm = (requestedFcsr >> 5) & 7u;
+        } else {
+            return false;
+        }
+    }
+
+    const std::uint32_t oldPc = impl_->pc;
+    std::copy(registers.begin(), registers.begin() + 32, impl_->x.begin());
+    impl_->x[0] = 0;
+    impl_->pc = registers[32];
+    if (impl_->isDsp()) {
+        std::copy(registers.begin() + 33, registers.begin() + 65, impl_->f.begin());
+        impl_->fflags = newFflags;
+        impl_->frm = newFrm;
+    }
+    if (impl_->pc != oldPc) {
+        impl_->hitBreakpoint.reset();
+        impl_->skipBreakpointPc.reset();
+    }
+    return true;
+}
+
+bool Cpu::readDebugMemory(std::uint32_t address,
+                          std::span<std::uint8_t> bytes) const {
+    if (bytes.empty()) return true;
+    if (bytes.size() > 0x100000000ull) return false;
+    const std::uint64_t end = static_cast<std::uint64_t>(address) + bytes.size();
+    if (end > 0x100000000ull) return false;
+
+    const std::vector<std::uint8_t>* memory = nullptr;
+    std::size_t offset = 0;
+    if (address < impl_->flashSize && end <= impl_->flashSize) {
+        memory = &impl_->flashImage;
+        offset = address;
+    } else if (address >= kRamBase
+               && end <= static_cast<std::uint64_t>(kRamBase) + impl_->ramSize) {
+        memory = &impl_->ram;
+        offset = static_cast<std::size_t>(address - kRamBase);
+    } else {
+        return false;
+    }
+    std::copy_n(memory->begin() + static_cast<std::ptrdiff_t>(offset),
+                bytes.size(), bytes.begin());
+    return true;
+}
+
+bool Cpu::writeDebugMemory(std::uint32_t address,
+                           std::span<const std::uint8_t> bytes) {
+    if (bytes.empty()) return true;
+    if (bytes.size() > 0x100000000ull) return false;
+    const std::uint64_t end = static_cast<std::uint64_t>(address) + bytes.size();
+    if (address < kRamBase
+        || end > static_cast<std::uint64_t>(kRamBase) + impl_->ramSize) {
+        return false;
+    }
+    std::copy(bytes.begin(), bytes.end(),
+              impl_->ram.begin() + static_cast<std::ptrdiff_t>(address - kRamBase));
+    return true;
+}
+
+bool Cpu::addDebugBreakpoint(DebugBreakpoint breakpoint) {
+    if (breakpoint.length == 0 || (breakpoint.address & 3u) != 0u
+        || static_cast<std::uint64_t>(breakpoint.address) + breakpoint.length > 0x100000000ull
+        || (breakpoint.kind != DebugBreakpoint::Kind::Software
+            && breakpoint.kind != DebugBreakpoint::Kind::Hardware)) {
+        return false;
+    }
+    if (std::find(impl_->debugBreakpoints.begin(), impl_->debugBreakpoints.end(),
+                  breakpoint) == impl_->debugBreakpoints.end()) {
+        impl_->debugBreakpoints.push_back(breakpoint);
+    }
+    impl_->hitBreakpoint.reset();
+    impl_->skipBreakpointPc.reset();
+    return true;
+}
+
+bool Cpu::removeDebugBreakpoint(DebugBreakpoint breakpoint) {
+    const auto found = std::find(impl_->debugBreakpoints.begin(),
+                                 impl_->debugBreakpoints.end(), breakpoint);
+    if (found == impl_->debugBreakpoints.end()) return false;
+    impl_->debugBreakpoints.erase(found);
+    impl_->hitBreakpoint.reset();
+    impl_->skipBreakpointPc.reset();
+    return true;
+}
+
+void Cpu::clearDebugBreakpoints() {
+    impl_->debugBreakpoints.clear();
+    impl_->hitBreakpoint.reset();
+    impl_->skipBreakpointPc.reset();
+}
+
+std::optional<DebugBreakpoint> Cpu::debugBreakpointHit() const {
+    return impl_->hitBreakpoint;
+}
+
+void Cpu::debugStep(Mmio& io) { impl_->debugStep(io); }
 
 } // namespace bitling

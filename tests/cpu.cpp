@@ -11,6 +11,7 @@ namespace {
 
 using bitling::Chip;
 using bitling::Cpu;
+using bitling::DebugBreakpoint;
 using bitling::Mmio;
 
 class TestMmio final : public Mmio {
@@ -467,6 +468,118 @@ void testReservedDynamicRoundingMode() {
     assert(cpu.csr(0x343) == invalid);
 }
 
+void testDebugRegistersAndMemory() {
+    Cpu m0(Chip::M0);
+    const std::array<std::uint8_t, 4> raw{0x13, 0, 0, 0};
+    m0.flash(raw);
+    assert(m0.debugRegisterCount() == 33u);
+    std::vector<std::uint32_t> regs(33);
+    assert(m0.readDebugRegisters(regs));
+    assert(regs[0] == 0u && regs[32] == 0u);
+    regs[0] = 0xffffffffu;
+    regs[1] = 0x12345678u;
+    regs[32] = 4u;
+    assert(m0.writeDebugRegisters(regs));
+    assert(m0.reg(0) == 0u && m0.reg(1) == 0x12345678u && m0.pc() == 4u);
+    assert(!m0.readDebugRegisters(std::span<std::uint32_t>(regs.data(), 32)));
+    assert(!m0.writeDebugRegisters(std::span<const std::uint32_t>(regs.data(), 32)));
+
+    std::array<std::uint8_t, 4> flashBytes{};
+    assert(m0.readDebugMemory(0, flashBytes));
+    assert(flashBytes == raw);
+    const std::array<std::uint8_t, 3> ramBytes{0x11, 0x22, 0x33};
+    assert(m0.writeDebugMemory(0x20000001u, ramBytes));
+    std::array<std::uint8_t, 3> copied{};
+    assert(m0.readDebugMemory(0x20000001u, copied) && copied == ramBytes);
+    assert(!m0.writeDebugMemory(0, ramBytes));
+    assert(!m0.readDebugMemory(0x40000000u, copied));
+    assert(!m0.writeDebugMemory(0x20007ffeu, ramBytes));
+    assert(!m0.readDebugMemory(0x20007ffeu, copied));
+    m0.reset();
+    copied.fill(0xff);
+    assert(m0.readDebugMemory(0x20000001u, copied));
+    const std::array<std::uint8_t, 3> zeroed{};
+    assert(copied == zeroed);
+
+    Cpu dsp(Chip::DSP1);
+    dsp.flash(raw);
+    assert(dsp.debugRegisterCount() == 68u);
+    std::vector<std::uint32_t> fpRegs(68);
+    assert(dsp.readDebugRegisters(fpRegs));
+    fpRegs[0] = 0xfeedfaceu;
+    fpRegs[1] = 0x87654321u;
+    fpRegs[32] = 4u;
+    fpRegs[33] = 0x7fc00001u;
+    fpRegs[65] = 0x1fu; // P write to fflags; stale fcsr alias must not undo it.
+    assert(dsp.writeDebugRegisters(fpRegs));
+    assert(dsp.reg(0) == 0 && dsp.reg(1) == 0x87654321u);
+    assert(dsp.freg(0) == 0x7fc00001u && dsp.pc() == 4u);
+    assert(dsp.readDebugRegisters(fpRegs));
+    assert(fpRegs[65] == 0x1fu && fpRegs[66] == 0 && fpRegs[67] == 0x1fu);
+
+    fpRegs[67] = 0x61u; // P write to fcsr updates both aliases.
+    assert(dsp.writeDebugRegisters(fpRegs));
+    assert(dsp.readDebugRegisters(fpRegs));
+    assert(fpRegs[65] == 1u && fpRegs[66] == 3u && fpRegs[67] == 0x61u);
+
+    fpRegs[65] = 2u; // P write to fflags leaves frm unchanged.
+    assert(dsp.writeDebugRegisters(fpRegs));
+    assert(dsp.readDebugRegisters(fpRegs));
+    assert(fpRegs[65] == 2u && fpRegs[66] == 3u && fpRegs[67] == 0x62u);
+
+    const std::uint32_t oldX1 = dsp.reg(1);
+    fpRegs[1] = 0xdeadbeefu;
+    fpRegs[65] = 3u;
+    fpRegs[66] = 2u;
+    fpRegs[67] = 0x61u; // conflicting simultaneous alias updates are rejected atomically
+    assert(!dsp.writeDebugRegisters(fpRegs));
+    assert(dsp.reg(1) == oldX1);
+    assert(dsp.csr(0x003) == 0x62u);
+}
+
+void testDebugBreakpointsAndSingleStep() {
+    std::vector<std::uint8_t> image;
+    append(image, addi(1, 0, 1));
+    append(image, addi(3, 0, 2));
+    append(image, 0x0000006fu); // JAL x0,0
+    Cpu cpu(Chip::M0);
+    cpu.flash(image);
+    TestMmio io;
+    const DebugBreakpoint software{DebugBreakpoint::Kind::Software, 4u, 4u};
+    const DebugBreakpoint hardwareAtSamePc{DebugBreakpoint::Kind::Hardware, 4u, 4u};
+    assert(cpu.addDebugBreakpoint(software));
+    assert(cpu.addDebugBreakpoint(software)); // duplicate insertion is idempotent
+    assert(cpu.addDebugBreakpoint(hardwareAtSamePc));
+    assert(!cpu.addDebugBreakpoint({DebugBreakpoint::Kind::Software, 4u, 0u}));
+    assert(!cpu.addDebugBreakpoint({DebugBreakpoint::Kind::Hardware, 2u, 2u}));
+    assert(!cpu.addDebugBreakpoint({DebugBreakpoint::Kind::Hardware, 0xfffffffcu, 8u}));
+
+    cpu.run(8, io);
+    assert(cpu.cycles() == 1u && cpu.pc() == 4u);
+    assert(cpu.reg(1) == 1u && cpu.reg(3) == 0u);
+    assert(cpu.debugBreakpointHit() == software);
+
+    cpu.run(1, io); // resume skips the current breakpoint exactly once
+    assert(cpu.cycles() == 2u && cpu.pc() == 8u);
+    assert(cpu.reg(3) == 2u && !cpu.debugBreakpointHit());
+
+    assert(cpu.removeDebugBreakpoint(software));
+    assert(!cpu.removeDebugBreakpoint(software));
+    assert(cpu.removeDebugBreakpoint(hardwareAtSamePc));
+    const DebugBreakpoint hardware{DebugBreakpoint::Kind::Hardware, 8u, 4u};
+    assert(cpu.addDebugBreakpoint(hardware));
+    cpu.run(1, io);
+    assert(cpu.cycles() == 2u && cpu.pc() == 8u);
+    assert(cpu.debugBreakpointHit() == hardware);
+
+    cpu.debugStep(io); // one instruction despite starting at the breakpoint
+    assert(cpu.cycles() == 3u && cpu.pc() == 8u);
+    assert(cpu.debugBreakpointHit() == hardware);
+    cpu.clearDebugBreakpoints();
+    assert(!cpu.debugBreakpointHit());
+    assert(!cpu.removeDebugBreakpoint(hardware));
+}
+
 void testTrapReturnAndMalformedImages() {
     std::vector<std::uint8_t> image;
     append(image, addi(1, 0, 16));
@@ -567,5 +680,7 @@ int main() {
     testFloatingPoint();
     testRoundingModesAndFenv();
     testReservedDynamicRoundingMode();
+    testDebugRegistersAndMemory();
+    testDebugBreakpointsAndSingleStep();
     testTrapReturnAndMalformedImages();
 }

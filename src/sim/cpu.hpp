@@ -17,6 +17,16 @@ public:
     virtual bool write(std::uint32_t addr, std::uint32_t value) = 0;
 };
 
+struct DebugBreakpoint {
+    enum class Kind : std::uint8_t { Software, Hardware };
+
+    Kind kind = Kind::Software;
+    std::uint32_t address = 0;
+    std::uint32_t length = 0;
+
+    friend bool operator==(const DebugBreakpoint&, const DebugBreakpoint&) = default;
+};
+
 class Cpu {
 public:
     explicit Cpu(Chip chip);
@@ -41,6 +51,27 @@ public:
     std::uint32_t reg(std::size_t index) const;
     std::uint32_t freg(std::size_t index) const;
     std::uint32_t csr(std::uint16_t address) const;
+
+    // GDB's 32-bit register order: x0..x31,pc, then on DSP1
+    // f0..f31,fflags,frm,fcsr. fcsr aliases (frm << 5) | fflags.
+    std::size_t debugRegisterCount() const noexcept;
+    bool readDebugRegisters(std::span<std::uint32_t> registers) const;
+    bool writeDebugRegisters(std::span<const std::uint32_t> registers);
+
+    // Physical debug accesses have no MMIO side effects. Flash and SRAM are
+    // readable; only SRAM is writable. A request must fit in one mapped region.
+    bool readDebugMemory(std::uint32_t address, std::span<std::uint8_t> bytes) const;
+    bool writeDebugMemory(std::uint32_t address, std::span<const std::uint8_t> bytes);
+
+    // Software and hardware breakpoints share an exact-PC simulator comparator.
+    // run() stops before a matching instruction. A following run() skips that
+    // PC once so the scheduler can resume; debugStep() executes one attempt and
+    // leaves scheduler-owned halt state unchanged.
+    bool addDebugBreakpoint(DebugBreakpoint breakpoint);
+    bool removeDebugBreakpoint(DebugBreakpoint breakpoint);
+    void clearDebugBreakpoints();
+    std::optional<DebugBreakpoint> debugBreakpointHit() const;
+    void debugStep(Mmio& io);
 
 private:
     struct Impl;
