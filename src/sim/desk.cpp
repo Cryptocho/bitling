@@ -1,11 +1,17 @@
 #include "desk.hpp"
+#include "soc_devices.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <deque>
+#include <exception>
+#include <limits>
 #include <map>
 #include <numeric>
+#include <semaphore>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -22,14 +28,34 @@ constexpr std::size_t kHistoryCapacity = 65'536;
 constexpr std::size_t kAdcFifoCapacity = 4'096;
 constexpr std::size_t kUartFifoCapacity = 256;
 constexpr std::uint32_t kEchoMaxDelaySamples = 2 * kSampleRateHz;
+constexpr std::size_t kMaximumRfPayloadBytes = 4'096;
+constexpr std::size_t kMaximumPanelBytes = 1'048'576;
+constexpr unsigned kKeyboardRows = 4;
+constexpr unsigned kKeyboardColumns = 10;
+constexpr unsigned kKeyboardKeys = kKeyboardRows * kKeyboardColumns;
 
 bool isGpio(Pin pin) {
-    return static_cast<unsigned>(pin) <=
-           static_cast<unsigned>(Pin::Gpio31);
+    const unsigned value = static_cast<unsigned>(pin);
+    return value <= static_cast<unsigned>(Pin::Gpio31) ||
+           (value >= static_cast<unsigned>(Pin::Gpio32) &&
+            value <= static_cast<unsigned>(Pin::Gpio47));
 }
 
 unsigned gpioIndex(Pin pin) {
-    return static_cast<unsigned>(pin);
+    const unsigned value = static_cast<unsigned>(pin);
+    return value <= static_cast<unsigned>(Pin::Gpio31)
+               ? value
+               : 32U + value - static_cast<unsigned>(Pin::Gpio32);
+}
+
+Pin gpioPin(unsigned index) {
+    return index < 32U ? static_cast<Pin>(index)
+                       : static_cast<Pin>(
+                             static_cast<unsigned>(Pin::Gpio32) + index - 32U);
+}
+
+unsigned gpioCount(Chip chip) {
+    return chip == Chip::M0 ? 16U : (chip == Chip::DSP1 ? 32U : 48U);
 }
 
 struct PinRefLess {
@@ -44,15 +70,23 @@ bool sameWire(const PinRef& a, const PinRef& b,
 }
 
 std::uint32_t clockHz(Chip chip) {
-    return chip == Chip::M0 ? 4'000'000U : 32'000'000U;
+    switch (chip) {
+    case Chip::M0:
+        return 4'000'000U;
+    case Chip::DSP1:
+        return 32'000'000U;
+    case Chip::SOC1:
+        return 64'000'000U;
+    }
+    return 0;
 }
 
 unsigned adcChannelCount(Chip chip) {
-    return chip == Chip::M0 ? 2U : 4U;
+    return chip == Chip::M0 ? 2U : (chip == Chip::DSP1 ? 4U : 0U);
 }
 
 unsigned dacChannelCount(Chip chip) {
-    return chip == Chip::M0 ? 1U : 4U;
+    return chip == Chip::M0 ? 1U : (chip == Chip::DSP1 ? 4U : 0U);
 }
 
 std::optional<DebugBreakpoint::Kind> toCpuBreakpointKind(
@@ -76,6 +110,21 @@ bool decodeAdcDacAddress(std::uint32_t addr, unsigned& channel,
     channel = byteOffset / 0x10U;
     offset = byteOffset % 0x10U;
     return true;
+}
+
+bool decodeUartAddress(std::uint32_t addr, unsigned& channel,
+                       unsigned& offset) {
+    if (addr >= BITLING_UART0_BASE && addr < BITLING_UART0_BASE + 0x10U) {
+        channel = 0;
+        offset = addr - BITLING_UART0_BASE;
+        return true;
+    }
+    if (addr >= BITLING_UART1_BASE && addr < BITLING_UART1_BASE + 0x10U) {
+        channel = 1;
+        offset = addr - BITLING_UART1_BASE;
+        return true;
+    }
+    return false;
 }
 
 float clampVoltage(float value) {
@@ -126,14 +175,16 @@ struct SampleHistory {
     std::size_t begin = 0;
     std::size_t size = 0;
 
-    void push(float value) {
-        if (size < samples.size()) {
-            samples[(begin + size) % samples.size()] = value;
-            ++size;
-            return;
+    void append(std::span<const float> values) {
+        const std::size_t end = (begin + size) % samples.size();
+        const std::size_t first = std::min(values.size(), samples.size() - end);
+        std::copy_n(values.begin(), first, samples.begin() + end);
+        std::copy(values.begin() + first, values.end(), samples.begin());
+        size += values.size();
+        if (size > samples.size()) {
+            begin = (begin + size - samples.size()) % samples.size();
+            size = samples.size();
         }
-        samples[begin] = value;
-        begin = (begin + 1) % samples.size();
     }
 
     std::vector<float> tail(std::size_t requested) const {
@@ -156,8 +207,8 @@ struct DelayedValue {
 
 struct GpioEvent {
     std::size_t sample = 0;
-    std::uint32_t direction = 0;
-    std::uint32_t output = 0;
+    std::uint64_t direction = 0;
+    std::uint64_t output = 0;
 };
 
 struct UartEvent {
@@ -224,8 +275,7 @@ void advanceUartTx(UartRuntime& uart, std::uint32_t baud,
 }
 
 void sampleUartReceiver(UartRuntime& uart, std::uint32_t baud, bool powered,
-                       float rxVoltage,
-                       const std::function<void(std::uint8_t)>* callback = nullptr) {
+                       float rxVoltage) {
     if (!powered || baud == 0) {
         uart.rxState = UartRuntime::RxState::Idle;
         uart.rxCountdown = 0;
@@ -271,12 +321,8 @@ void sampleUartReceiver(UartRuntime& uart, std::uint32_t baud, bool powered,
         if (uart.rxCountdown > 1) {
             --uart.rxCountdown;
         } else {
-            if (high) {
-                if (callback && *callback) {
-                    (*callback)(uart.rxByte);
-                } else if (uart.rxQueue.size() < kUartFifoCapacity) {
-                    uart.rxQueue.push_back(uart.rxByte);
-                }
+            if (high && uart.rxQueue.size() < kUartFifoCapacity) {
+                uart.rxQueue.push_back(uart.rxByte);
             }
             uart.rxState = UartRuntime::RxState::Idle;
         }
@@ -290,12 +336,18 @@ struct SpiCommit {
 };
 
 struct Board {
-    Board(std::string boardId, Chip boardChip)
-        : id(std::move(boardId)), chip(boardChip), cpu(boardChip) {}
+    Board(std::string boardId, Chip boardChip, std::size_t socRamBytes)
+        : id(std::move(boardId)), chip(boardChip),
+          cpu(boardChip, socRamBytes) {
+        if (chip == Chip::SOC1) {
+            socDevices = std::make_unique<SocDevices>(false);
+        }
+    }
 
     std::string id;
     Chip chip;
     Cpu cpu;
+    std::unique_ptr<SocDevices> socDevices;
     bool powered = true;
     bool halted = false;
     std::uint64_t clockRemainder = 0;
@@ -303,16 +355,17 @@ struct Board {
     std::uint32_t flashDataWord = 0;
     std::string chronoCellId;
 
-    std::uint32_t gpioDirection = 0;
-    std::uint32_t gpioOutput = 0;
-    std::uint32_t gpioInput = 0;
+    std::uint64_t gpioDirection = 0;
+    std::uint64_t gpioOutput = 0;
+    std::uint64_t gpioInput = 0;
+    std::vector<std::uint64_t> sharedGpioMasks;
     GpioEvent sampleGpio;
     std::size_t gpioCursor = 0;
-    std::size_t uartCursor = 0;
     std::vector<GpioEvent> gpioEvents;
-    std::uint32_t uartBaudRegister = 0;
-    std::vector<UartEvent> uartEvents;
-    UartRuntime uart;
+    std::array<std::size_t, 2> uartCursor{};
+    std::array<std::uint32_t, 2> uartBaudRegister{};
+    std::array<std::vector<UartEvent>, 2> uartEvents;
+    std::array<UartRuntime, 2> uart;
     bool spiSelected = false;
     bool spiTransactionFaulted = false;
     std::vector<std::uint8_t> spiBurst;
@@ -321,15 +374,25 @@ struct Board {
     std::array<std::deque<std::uint16_t>, 4> adcFifos;
     std::array<std::deque<std::uint16_t>, 4> dacFifos;
     std::array<float, 4> dacVoltages{};
+    std::string rfTrx1Id;
+    std::uint32_t rfFrequencyHz = BITLING_RF_DEFAULT_FREQUENCY_HZ;
+    std::uint32_t rfBandwidthHz = BITLING_RF_DEFAULT_BANDWIDTH_HZ;
+    std::uint32_t rfTxLength = 0;
+    std::vector<std::uint8_t> rfTxFifo;
+    std::vector<std::vector<std::uint8_t>> rfPendingTransmits;
+    std::deque<RfReception> rfRxQueue;
+    std::size_t rfRxOffset = 0;
+    std::int32_t rfRssiDbm = -90;
 
     std::uint64_t runCycleBase = 0;
     std::uint32_t runBudget = 0;
+    std::exception_ptr runError;
 
     struct Terminal {
         std::size_t group;
         PinSnapshot* snapshot;
     };
-    std::array<Terminal, static_cast<unsigned>(Pin::Vcc) + 1> terminals{};
+    std::array<Terminal, static_cast<unsigned>(Pin::Sda) + 1> terminals{};
     std::size_t group(Pin pin, unsigned channel = 0) const {
         return terminals[static_cast<unsigned>(pin) + channel].group;
     }
@@ -368,6 +431,51 @@ struct Oled {
     std::uint64_t frameCount = 0;
 };
 
+struct Panel {
+    std::string id;
+    PinRef sck;
+    PinRef mosi;
+    PinRef cs;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint8_t> framebuffer;
+    std::uint64_t frameCount = 0;
+};
+
+struct KeyboardMatrix {
+    std::string id;
+    std::array<PinRef, kKeyboardRows> rows;
+    std::array<PinRef, kKeyboardColumns> columns;
+    std::array<bool, kKeyboardKeys> keys{};
+};
+
+struct RfModule {
+    std::string id;
+    std::string board;
+};
+
+struct EtherSense {
+    std::string id;
+    std::string receiverId;
+    PinRef output;
+    RfPosition position{};
+    float outputVoltage = 0.0F;
+    double powerMw = 0.0;
+    double rssiDbm = -90.0;
+    std::size_t outputGroup = 0;
+};
+
+struct CardSlot {
+    std::string id;
+    PinRef present;
+    PinRef vcc;
+    std::array<PinRef, 4> contacts;
+    bool inserted = true;
+    bool available = false;
+    std::size_t presentGroup = 0;
+    std::size_t vccGroup = 0;
+};
+
 struct Button {
     std::string id;
     PinRef a;
@@ -401,6 +509,10 @@ struct EchoCrystal {
     std::uint32_t delaySamples = 1;
     float feedback = 0.0F;
     float outputVoltage = 0.0F;
+    std::size_t inputGroup = 0;
+    std::size_t outputGroup = 0;
+    std::size_t delayGroup = 0;
+    std::size_t feedbackGroup = 0;
 };
 
 struct EntangledPin {
@@ -416,6 +528,8 @@ struct UartBridge {
     std::uint32_t baud = 9'600;
     UartRuntime uart;
     std::function<void(std::uint8_t)> rxCallback;
+    std::size_t txGroup = 0;
+    std::size_t rxGroup = 0;
 };
 
 struct ChronoCell {
@@ -461,6 +575,12 @@ struct Drivers {
         ++count;
         minimum = std::min(minimum, voltage);
         maximum = std::max(maximum, voltage);
+    }
+
+    bool conflict() const { return maximum - minimum > 0.01F; }
+
+    double voltage() const {
+        return count == 0 || conflict() ? 0.0 : sum / count;
     }
 };
 
@@ -523,11 +643,14 @@ struct Topology {
 
 } // namespace
 
-struct Desk::Impl final : Mmio {
+struct Desk::Impl {
     std::map<std::string, Board, std::less<>> boards;
     std::map<std::string, Resistor, std::less<>> resistors;
     std::map<std::string, Led, std::less<>> leds;
     std::map<std::string, Oled, std::less<>> oleds;
+    std::map<std::string, Panel, std::less<>> panels;
+    std::map<std::string, KeyboardMatrix, std::less<>> keyboardMatrices;
+    std::map<std::string, CardSlot, std::less<>> cardSlots;
     std::map<std::string, Button, std::less<>> buttons;
     std::map<std::string, Pad, std::less<>> pads;
     std::map<std::string, ChronoCell, std::less<>> chronos;
@@ -535,6 +658,8 @@ struct Desk::Impl final : Mmio {
     std::map<std::string, Potentiometer, std::less<>> potentiometers;
     std::map<std::string, EchoCrystal, std::less<>> echoCrystals;
     std::map<std::string, EntangledPin, std::less<>> entangledPins;
+    std::map<std::string, RfModule, std::less<>> rfModules;
+    std::map<std::string, EtherSense, std::less<>> etherSenses;
     std::vector<Connection> connections;
     std::map<PinRef, Pull, PinRefLess> pulls;
     std::map<PinRef, std::deque<float>, PinRefLess> analogInputs;
@@ -543,13 +668,17 @@ struct Desk::Impl final : Mmio {
     std::vector<PinSnapshot*> latchedPinFaults;
     std::vector<DiagnosticEvent> diagnosticEvents;
     std::uint64_t elapsedSamples = 0;
-    Board* activeBoard = nullptr;
+    RfEther rfEther;
+    std::function<void(RfAirFrame)> rfTxCallback;
     Topology topology;
     std::vector<Drivers> localDrivers;
+    std::vector<std::array<float, kSamplesPerQuantum>> voltageBlocks;
     bool topologyDirty = true;
 
-    bool read(std::uint32_t addr, std::uint32_t& value) override;
-    bool write(std::uint32_t addr, std::uint32_t value) override;
+    bool read(Board& board, std::uint32_t addr, std::uint32_t& value);
+    bool write(Board& board, std::uint32_t addr, std::uint32_t value);
+    std::uint64_t nowSamples(const Board& board) const;
+    std::uint32_t pendingInterrupts(const Board& board) const;
 
     bool hasId(std::string_view id) const;
     void validatePin(const PinRef& pin) const;
@@ -563,16 +692,71 @@ struct Desk::Impl final : Mmio {
     void driveSample(Board& board, std::size_t sample);
     bool resolveNetwork(std::size_t sample);
     void processEchoCrystals();
+    void runCpu(Board& board) noexcept;
+    void computeBoards();
     void runQuantum();
-    void runUartSample(Board& board, std::size_t sample,
-                       std::size_t& eventCursor, float& txVoltage);
-    void sampleUartRx(Board& board, float rxVoltage);
+    void runUartSample(Board& board, unsigned channel, std::size_t sample,
+                       float& txVoltage);
+    void sampleUartRx(Board& board, unsigned channel, float rxVoltage);
+    void commitRfQuantum();
     void commitSpiBursts();
     bool spiWired(const Board& board, const Oled& oled) const;
+    bool spiWired(const Board& board, const Panel& panel) const;
+    bool cardSlotSupplyConnected(const CardSlot& slot) const;
+    void updateBlockSlotPresence(bool preflight);
     void tripLedFaults();
     void latchElectricalFaults();
     void resetBoard(Board& board);
-    std::uint32_t readInputs(const Board& board) const;
+    std::uint64_t readInputs(const Board& board) const;
+    std::uint64_t readInputsAt(const Board& board, std::size_t sample) const;
+
+    struct BoardBus final : Mmio {
+        Impl& impl;
+        Board& board;
+
+        BoardBus(Impl& implementation, Board& target)
+            : impl(implementation), board(target) {}
+
+        bool read(std::uint32_t addr, std::uint32_t& value) override {
+            return impl.read(board, addr, value);
+        }
+        bool write(std::uint32_t addr, std::uint32_t value) override {
+            return impl.write(board, addr, value);
+        }
+        std::uint32_t pendingInterrupts() const override {
+            return impl.pendingInterrupts(board);
+        }
+        std::uint64_t time() const override {
+            return impl.nowSamples(board);
+        }
+    };
+
+    // A worker writes only its assigned board. Shared inputs (e.g. chrono
+    // cells) stay read-only until the scheduler has acquired every done.
+    struct CpuWorker {
+        Board* target = nullptr;
+        std::binary_semaphore start{0};
+        std::binary_semaphore done{0};
+        std::jthread thread;
+
+        explicit CpuWorker(Impl& desk) : thread([this, &desk] {
+            for (;;) {
+                start.acquire();
+                if (!target) {
+                    return;
+                }
+                desk.runCpu(*target);
+                done.release();
+            }
+        }) {}
+
+        ~CpuWorker() {
+            target = nullptr;
+            start.release();
+        }
+    };
+    std::vector<Board*> activeBoards;
+    std::deque<CpuWorker> workers;
 };
 
 bool Desk::Impl::hasId(std::string_view id) const {
@@ -580,13 +764,18 @@ bool Desk::Impl::hasId(std::string_view id) const {
            resistors.find(id) != resistors.end() ||
            leds.find(id) != leds.end() ||
            oleds.find(id) != oleds.end() ||
+           panels.find(id) != panels.end() ||
+           keyboardMatrices.find(id) != keyboardMatrices.end() ||
+           cardSlots.find(id) != cardSlots.end() ||
            buttons.find(id) != buttons.end() ||
            pads.find(id) != pads.end() ||
            chronos.find(id) != chronos.end() ||
            potentiometers.find(id) != potentiometers.end() ||
            echoCrystals.find(id) != echoCrystals.end() ||
            entangledPins.find(id) != entangledPins.end() ||
-           uartBridges.find(id) != uartBridges.end();
+           uartBridges.find(id) != uartBridges.end() ||
+           rfModules.find(id) != rfModules.end() ||
+           etherSenses.find(id) != etherSenses.end();
 }
 
 void Desk::Impl::validatePin(const PinRef& pin) const {
@@ -594,22 +783,37 @@ void Desk::Impl::validatePin(const PinRef& pin) const {
         throw std::invalid_argument("pin device ID must not be empty");
     }
     if (const auto board = boards.find(pin.device); board != boards.end()) {
-        const auto value = static_cast<unsigned>(pin.pin);
         if (isGpio(pin.pin)) {
-            if (gpioIndex(pin.pin) < 16 ||
-                board->second.chip == Chip::DSP1) {
+            if (gpioIndex(pin.pin) < gpioCount(board->second.chip)) {
                 return;
             }
-            throw std::invalid_argument("M0 exposes only GPIO0 through GPIO15");
         }
-        if (board->second.chip == Chip::M0 &&
-            (pin.pin == Pin::Adc2 || pin.pin == Pin::Adc3 ||
-             pin.pin == Pin::Dac1 || pin.pin == Pin::Dac2 ||
-             pin.pin == Pin::Dac3)) {
-            throw std::invalid_argument("pin is not present on an M0 board");
+        if (pin.pin == Pin::Uart0Tx || pin.pin == Pin::Uart0Rx ||
+            pin.pin == Pin::Spi0Sck || pin.pin == Pin::Spi0Mosi ||
+            pin.pin == Pin::Spi0Cs || pin.pin == Pin::I2c0Scl ||
+            pin.pin == Pin::I2c0Sda || pin.pin == Pin::Gnd ||
+            pin.pin == Pin::Vcc) {
+            return;
         }
-        if (value >= static_cast<unsigned>(Pin::Uart0Tx) &&
-            value <= static_cast<unsigned>(Pin::Vcc)) {
+        if (board->second.chip != Chip::M0 &&
+            (pin.pin == Pin::Uart1Tx || pin.pin == Pin::Uart1Rx)) {
+            return;
+        }
+        if (board->second.chip == Chip::SOC1 &&
+            pin.pin == Pin::BlockPresent) {
+            return;
+        }
+        const unsigned value = static_cast<unsigned>(pin.pin);
+        if (value >= static_cast<unsigned>(Pin::Adc0) &&
+            value <= static_cast<unsigned>(Pin::Adc3) &&
+            value - static_cast<unsigned>(Pin::Adc0) <
+                adcChannelCount(board->second.chip)) {
+            return;
+        }
+        if (value >= static_cast<unsigned>(Pin::Dac0) &&
+            value <= static_cast<unsigned>(Pin::Dac3) &&
+            value - static_cast<unsigned>(Pin::Dac0) <
+                dacChannelCount(board->second.chip)) {
             return;
         }
         throw std::invalid_argument("pin is not present on board " + pin.device);
@@ -619,6 +823,13 @@ void Desk::Impl::validatePin(const PinRef& pin) const {
             return;
         }
         throw std::invalid_argument("pad has only an A terminal");
+    }
+    if (chronos.contains(pin.device)) {
+        if (pin.pin == Pin::Scl || pin.pin == Pin::Sda ||
+            pin.pin == Pin::Gnd) {
+            return;
+        }
+        throw std::invalid_argument("chrono_cell has Scl, Sda, and Gnd pins");
     }
     if (potentiometers.contains(pin.device)) {
         if (pin.pin == Pin::A || pin.pin == Pin::Wiper ||
@@ -646,6 +857,35 @@ void Desk::Impl::validatePin(const PinRef& pin) const {
         }
         throw std::invalid_argument("UART bridge has only Tx and Rx pins");
     }
+    if (panels.contains(pin.device)) {
+        if (pin.pin == Pin::Sck || pin.pin == Pin::Mosi ||
+            pin.pin == Pin::Cs) {
+            return;
+        }
+        throw std::invalid_argument("panel has only Sck, Mosi, and Cs pins");
+    }
+    if (keyboardMatrices.contains(pin.device)) {
+        if ((pin.pin >= Pin::Column0 && pin.pin <= Pin::Column9) ||
+            (pin.pin >= Pin::Row0 && pin.pin <= Pin::Row3)) {
+            return;
+        }
+        throw std::invalid_argument("keyboard matrix pin is not available");
+    }
+    if (cardSlots.contains(pin.device)) {
+        const auto& slot = cardSlots.at(pin.device);
+        if (pin == slot.present || pin == slot.vcc ||
+            std::find(slot.contacts.begin(), slot.contacts.end(), pin) !=
+                slot.contacts.end()) {
+            return;
+        }
+        throw std::invalid_argument("card slot pin is not available");
+    }
+    if (etherSenses.contains(pin.device)) {
+        if (pin.pin == Pin::A) {
+            return;
+        }
+        throw std::invalid_argument("ether_sense has only an A output pin");
+    }
     if (resistors.contains(pin.device) || leds.contains(pin.device) ||
         buttons.contains(pin.device)) {
         if (pin.pin == Pin::A || pin.pin == Pin::B) {
@@ -665,26 +905,38 @@ void Desk::Impl::validatePin(const PinRef& pin) const {
 
 std::vector<PinRef> Desk::Impl::allPins() const {
     std::vector<PinRef> pins;
-    pins.reserve(boards.size() * 47 + resistors.size() * 2 +
+    pins.reserve(boards.size() * 64 + resistors.size() * 2 +
                  leds.size() * 2 + oleds.size() * 3 + buttons.size() * 2 +
+                 panels.size() * 3 + keyboardMatrices.size() * 14 +
+                 cardSlots.size() * 6 +
                  pads.size() + potentiometers.size() * 3 +
                  echoCrystals.size() * 4 + entangledPins.size() +
-                 uartBridges.size() * 2);
+                 uartBridges.size() * 2 + etherSenses.size());
     for (const auto& [id, board] : boards) {
-        const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
-        for (unsigned pin = 0; pin < gpioCount; ++pin) {
-            pins.push_back({id, static_cast<Pin>(pin)});
+        for (unsigned pin = 0; pin < gpioCount(board.chip); ++pin) {
+            pins.push_back({id, gpioPin(pin)});
         }
         for (Pin pin : {Pin::Uart0Tx, Pin::Uart0Rx, Pin::Spi0Sck,
-                        Pin::Spi0Mosi, Pin::Spi0Cs, Pin::Adc0, Pin::Adc1,
-                        Pin::Dac0, Pin::Gnd, Pin::Vcc}) {
+                        Pin::Spi0Mosi, Pin::Spi0Cs, Pin::I2c0Scl,
+                        Pin::I2c0Sda, Pin::Gnd, Pin::Vcc}) {
             pins.push_back({id, pin});
         }
-        if (board.chip == Chip::DSP1) {
-            for (Pin pin : {Pin::Adc2, Pin::Adc3, Pin::Dac1, Pin::Dac2,
-                            Pin::Dac3}) {
-                pins.push_back({id, pin});
-            }
+        if (board.chip != Chip::M0) {
+            pins.push_back({id, Pin::Uart1Tx});
+            pins.push_back({id, Pin::Uart1Rx});
+        }
+        if (board.chip == Chip::SOC1) {
+            pins.push_back({id, Pin::BlockPresent});
+        }
+        for (unsigned channel = 0; channel < adcChannelCount(board.chip);
+             ++channel) {
+            pins.push_back({id, static_cast<Pin>(
+                                    static_cast<unsigned>(Pin::Adc0) + channel)});
+        }
+        for (unsigned channel = 0; channel < dacChannelCount(board.chip);
+             ++channel) {
+            pins.push_back({id, static_cast<Pin>(
+                                    static_cast<unsigned>(Pin::Dac0) + channel)});
         }
     }
     const auto addAb = [&pins](const auto& components) {
@@ -700,6 +952,12 @@ std::vector<PinRef> Desk::Impl::allPins() const {
     for (const auto& [id, pad] : pads) {
         (void)id;
         pins.push_back(pad.terminal);
+    }
+    for (const auto& [id, chrono] : chronos) {
+        (void)chrono;
+        pins.push_back({id, Pin::Scl});
+        pins.push_back({id, Pin::Sda});
+        pins.push_back({id, Pin::Gnd});
     }
     for (const auto& [id, potentiometer] : potentiometers) {
         (void)id;
@@ -729,6 +987,27 @@ std::vector<PinRef> Desk::Impl::allPins() const {
         pins.push_back({id, Pin::Mosi});
         pins.push_back({id, Pin::Cs});
     }
+    for (const auto& [id, panel] : panels) {
+        (void)panel;
+        pins.push_back({id, Pin::Sck});
+        pins.push_back({id, Pin::Mosi});
+        pins.push_back({id, Pin::Cs});
+    }
+    for (const auto& [id, matrix] : keyboardMatrices) {
+        (void)id;
+        pins.insert(pins.end(), matrix.columns.begin(), matrix.columns.end());
+        pins.insert(pins.end(), matrix.rows.begin(), matrix.rows.end());
+    }
+    for (const auto& [id, slot] : cardSlots) {
+        (void)id;
+        pins.push_back(slot.present);
+        pins.push_back(slot.vcc);
+        pins.insert(pins.end(), slot.contacts.begin(), slot.contacts.end());
+    }
+    for (const auto& [id, sense] : etherSenses) {
+        (void)id;
+        pins.push_back(sense.output);
+    }
     return pins;
 }
 
@@ -741,10 +1020,14 @@ void Desk::Impl::clearHardware(Board& board) {
     board.halted = false;
     board.gpioDirection = 0;
     board.gpioOutput = 0;
+    board.gpioInput = 0;
     board.gpioEvents.clear();
-    board.uartBaudRegister = 0;
-    board.uartEvents.clear();
-    board.uart = UartRuntime{};
+    board.uartBaudRegister.fill(0);
+    board.uartCursor.fill(0);
+    for (auto& events : board.uartEvents) {
+        events.clear();
+    }
+    board.uart = {};
     board.spiSelected = false;
     board.spiTransactionFaulted = false;
     board.spiBurst.clear();
@@ -757,6 +1040,14 @@ void Desk::Impl::clearHardware(Board& board) {
         fifo.clear();
     }
     board.dacVoltages.fill(0.0F);
+    board.rfFrequencyHz = BITLING_RF_DEFAULT_FREQUENCY_HZ;
+    board.rfBandwidthHz = BITLING_RF_DEFAULT_BANDWIDTH_HZ;
+    board.rfTxLength = 0;
+    board.rfTxFifo.clear();
+    board.rfPendingTransmits.clear();
+    board.rfRxQueue.clear();
+    board.rfRxOffset = 0;
+    board.rfRssiDbm = -90;
     board.electricalFault.reset();
     clearLatchedFaults();
 }
@@ -806,6 +1097,17 @@ void Desk::Impl::buildTopology() {
         (void)id;
         if (button.pressed) {
             sets.join(indexOf.at(button.a), indexOf.at(button.b));
+        }
+    }
+    for (const auto& [id, matrix] : keyboardMatrices) {
+        (void)id;
+        for (unsigned row = 0; row < kKeyboardRows; ++row) {
+            for (unsigned column = 0; column < kKeyboardColumns; ++column) {
+                if (matrix.keys[row * kKeyboardColumns + column]) {
+                    sets.join(indexOf.at(matrix.rows[row]),
+                              indexOf.at(matrix.columns[column]));
+                }
+            }
         }
     }
     std::map<std::string, std::size_t, std::less<>> entangledChannels;
@@ -859,6 +1161,22 @@ void Desk::Impl::buildTopology() {
             next.boardPins.emplace_back(&board->second, pin.pin);
         }
     }
+    // Within a quantum an output immediately drives its own board's GPIOs
+    // on the same ideal net (including a closed keyboard matrix contact).
+    for (auto& [id, board] : boards) {
+        (void)id;
+        std::map<std::size_t, std::uint64_t> masks;
+        for (unsigned bit = 0; bit < gpioCount(board.chip); ++bit) {
+            masks[board.group(gpioPin(bit))] |= std::uint64_t{1} << bit;
+        }
+        board.sharedGpioMasks.clear();
+        for (const auto& [group, mask] : masks) {
+            (void)group;
+            if (!std::has_single_bit(mask)) {
+                board.sharedGpioMasks.push_back(mask);
+            }
+        }
+    }
     for (const auto& [pin, pull] : pulls) {
         Group& group = next.groups[next.groupOf.at(pin)];
         const double conductance = 1.0F / kPullResistance;
@@ -867,28 +1185,65 @@ void Desk::Impl::buildTopology() {
             group.pullRhs += conductance * kSupplyVoltage;
         }
     }
-    for (const auto& [id, bridge] : uartBridges) {
+    for (auto& [id, echo] : echoCrystals) {
         (void)id;
+        echo.inputGroup = next.groupOf.at(echo.input);
+        echo.outputGroup = next.groupOf.at(echo.output);
+        echo.delayGroup = next.groupOf.at(echo.delayCv);
+        echo.feedbackGroup = next.groupOf.at(echo.feedbackCv);
+    }
+    for (auto& [id, sense] : etherSenses) {
+        (void)id;
+        sense.outputGroup = next.groupOf.at(sense.output);
+    }
+    for (auto& [id, slot] : cardSlots) {
+        (void)id;
+        slot.presentGroup = next.groupOf.at(slot.present);
+        slot.vccGroup = next.groupOf.at(slot.vcc);
+    }
+    for (auto& [id, bridge] : uartBridges) {
+        (void)id;
+        bridge.txGroup = next.groupOf.at(bridge.tx);
+        bridge.rxGroup = next.groupOf.at(bridge.rx);
         if (pulls.contains(bridge.rx)) {
             continue;
         }
-        Group& group = next.groups[next.groupOf.at(bridge.rx)];
+        Group& group = next.groups[bridge.rxGroup];
         const double conductance = 1.0 / kPullResistance;
         group.pullConductance += conductance;
         group.pullRhs += conductance * kSupplyVoltage;
+    }
+    for (const auto& [id, matrix] : keyboardMatrices) {
+        (void)id;
+        for (const PinRef& column : matrix.columns) {
+            if (pulls.contains(column)) {
+                continue;
+            }
+            Group& group = next.groups[next.groupOf.at(column)];
+            const double conductance = 1.0 / kPullResistance;
+            group.pullConductance += conductance;
+            group.pullRhs += conductance * kSupplyVoltage;
+        }
     }
     for (const auto& [id, board] : boards) {
         if (!board.powered) {
             continue;
         }
-        const PinRef rx{id, Pin::Uart0Rx};
-        if (pulls.contains(rx)) {
-            continue;
+        for (Pin rxPin : {Pin::Uart0Rx, Pin::Uart1Rx,
+                          Pin::BlockPresent}) {
+            if ((rxPin == Pin::Uart1Rx && board.chip == Chip::M0) ||
+                (rxPin == Pin::BlockPresent && board.chip != Chip::SOC1)) {
+                continue;
+            }
+            const PinRef rx{id, rxPin};
+            if (pulls.contains(rx)) {
+                continue;
+            }
+            Group& group = next.groups[next.groupOf.at(rx)];
+            const double conductance = 1.0 / kPullResistance;
+            group.pullConductance += conductance;
+            group.pullRhs += conductance * kSupplyVoltage;
         }
-        Group& group = next.groups[next.groupOf.at(rx)];
-        const double conductance = 1.0 / kPullResistance;
-        group.pullConductance += conductance;
-        group.pullRhs += conductance * kSupplyVoltage;
     }
     for (Connection& connection : connections) {
         if (connection.interboard) {
@@ -957,6 +1312,7 @@ void Desk::Impl::buildTopology() {
         }
     }
     localDrivers.resize(next.groups.size());
+    voltageBlocks.resize(next.groups.size());
     topology = std::move(next);
     topologyDirty = false;
 }
@@ -1100,13 +1456,11 @@ bool Topology::resolveSample(const std::vector<Drivers>& drivers,
         group.reached = group.fixed;
         group.result.fault.reset();
         if (group.fixed) {
-            if (drive.maximum - drive.minimum > 0.01F) {
+            if (drive.conflict()) {
                 group.result.fault = NetFault::ShortCircuit;
                 conflict = true;
-                group.fixedVoltage = 0.0;
-            } else {
-                group.fixedVoltage = drive.sum / drive.count;
             }
+            group.fixedVoltage = drive.voltage();
             group.result.voltage = static_cast<float>(group.fixedVoltage);
             group.result.floating = false;
         } else if (edges[i].empty()) {
@@ -1151,24 +1505,55 @@ bool Topology::resolveSample(const std::vector<Drivers>& drivers,
     return conflict;
 }
 
-std::uint32_t Desk::Impl::readInputs(const Board& board) const {
-    std::uint32_t result = 0;
-    const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
-    for (unsigned bit = 0; bit < gpioCount; ++bit) {
-        if (board.snapshot(static_cast<Pin>(bit)).voltage >= kLogicThreshold) {
-            result |= (1U << bit);
+std::uint64_t Desk::Impl::readInputs(const Board& board) const {
+    std::uint64_t result = 0;
+    for (unsigned bit = 0; bit < gpioCount(board.chip); ++bit) {
+        if (board.snapshot(gpioPin(bit)).voltage >= kLogicThreshold) {
+            result |= (std::uint64_t{1} << bit);
         }
     }
     return result;
 }
 
-bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
-    if (activeBoard == nullptr || (addr & 0x3U) != 0U) {
+std::uint64_t Desk::Impl::readInputsAt(const Board& board,
+                                       std::size_t sample) const {
+    GpioEvent state = board.sampleGpio;
+    for (const GpioEvent& event : board.gpioEvents) {
+        if (event.sample > sample) {
+            break;
+        }
+        state = event;
+    }
+    std::uint64_t result = (board.gpioInput & ~state.direction) |
+                           (state.output & state.direction);
+    for (const std::uint64_t mask : board.sharedGpioMasks) {
+        const std::uint64_t driven = state.direction & mask;
+        if (driven != 0) {
+            // Only unanimously high drivers read high; conflicts clamp low.
+            result = (state.output & driven) == driven ? result | mask
+                                                       : result & ~mask;
+        }
+    }
+    return result;
+}
+
+std::uint64_t Desk::Impl::nowSamples(const Board& board) const {
+    return elapsedSamples + eventSample(board);
+}
+
+std::uint32_t Desk::Impl::pendingInterrupts(const Board& board) const {
+    return board.socDevices
+               ? board.socDevices->pendingInterruptsAt(nowSamples(board))
+               : 0U;
+}
+
+bool Desk::Impl::read(Board& board, std::uint32_t addr,
+                      std::uint32_t& value) {
+    if ((addr & 0x3U) != 0U) {
         return false;
     }
-    Board& board = *activeBoard;
     if (addr == BITLING_SYS_ELAPSED_TICKS) {
-        value = static_cast<std::uint32_t>(elapsedSamples);
+        value = static_cast<std::uint32_t>(nowSamples(board));
         return true;
     }
     if (addr == BITLING_SYS_CLOCK_HZ) {
@@ -1201,59 +1586,103 @@ bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
         }
         return true;
     }
+
     if (addr == BITLING_GPIO_DIRECTION) {
-        value = board.gpioDirection & 0xffffU;
+        value = static_cast<std::uint32_t>(board.gpioDirection) & 0xffffU;
         return true;
     }
     if (addr == BITLING_GPIO_OUTPUT) {
-        value = board.gpioOutput & 0xffffU;
+        value = static_cast<std::uint32_t>(board.gpioOutput) & 0xffffU;
         return true;
     }
     if (addr == BITLING_GPIO_INPUT) {
-        value = board.gpioInput & 0xffffU;
+        const std::uint64_t inputs =
+            board.runBudget == 0
+                ? board.gpioInput
+                : readInputsAt(board, eventSample(board));
+        value = static_cast<std::uint32_t>(inputs) & 0xffffU;
         return true;
     }
     if (addr == BITLING_GPIO_DIRECTION_HIGH ||
         addr == BITLING_GPIO_OUTPUT_HIGH || addr == BITLING_GPIO_INPUT_HIGH) {
-        if (board.chip != Chip::DSP1) {
+        if (board.chip == Chip::M0) {
             return false;
         }
         if (addr == BITLING_GPIO_DIRECTION_HIGH) {
-            value = board.gpioDirection >> 16;
+            value = static_cast<std::uint32_t>(board.gpioDirection >> 16) &
+                    0xffffU;
         } else if (addr == BITLING_GPIO_OUTPUT_HIGH) {
-            value = board.gpioOutput >> 16;
+            value = static_cast<std::uint32_t>(board.gpioOutput >> 16) &
+                    0xffffU;
         } else {
-            value = board.gpioInput >> 16;
+            const std::uint64_t inputs =
+                board.runBudget == 0
+                    ? board.gpioInput
+                    : readInputsAt(board, eventSample(board));
+            value = static_cast<std::uint32_t>(inputs >> 16) &
+                    0xffffU;
         }
         return true;
     }
-    if (addr == BITLING_UART0_BAUD) {
-        value = board.uartBaudRegister;
-        return true;
-    }
-    if (addr == BITLING_UART0_STATUS) {
-        std::size_t pending = board.uart.txQueue.size() +
-                              (board.uart.transmitting ? 1U : 0U);
-        for (const UartEvent& event : board.uartEvents) {
-            pending += event.kind == UartEvent::Kind::Tx ? 1U : 0U;
+    if (addr == BITLING_GPIO_DIRECTION_HIGH2 ||
+        addr == BITLING_GPIO_OUTPUT_HIGH2 || addr == BITLING_GPIO_INPUT_HIGH2) {
+        if (board.chip != Chip::SOC1) {
+            return false;
         }
-        value = pending < kUartFifoCapacity
-                    ? BITLING_UART_STATUS_TX_READY
-                    : 0U;
-        if (!board.uart.rxQueue.empty()) {
-            value |= BITLING_UART_STATUS_RX_AVAILABLE;
-        }
-        return true;
-    }
-    if (addr == BITLING_UART0_RX) {
-        if (board.uart.rxQueue.empty()) {
-            value = 0;
+        if (addr == BITLING_GPIO_DIRECTION_HIGH2) {
+            value = static_cast<std::uint32_t>(board.gpioDirection >> 32) &
+                    0xffffU;
+        } else if (addr == BITLING_GPIO_OUTPUT_HIGH2) {
+            value = static_cast<std::uint32_t>(board.gpioOutput >> 32) &
+                    0xffffU;
         } else {
-            value = board.uart.rxQueue.front();
-            board.uart.rxQueue.pop_front();
+            const std::uint64_t inputs =
+                board.runBudget == 0
+                    ? board.gpioInput
+                    : readInputsAt(board, eventSample(board));
+            value = static_cast<std::uint32_t>(inputs >> 32) &
+                    0xffffU;
         }
         return true;
     }
+
+    unsigned uartChannel = 0;
+    unsigned uartOffset = 0;
+    if (decodeUartAddress(addr, uartChannel, uartOffset)) {
+        if (uartChannel == 1 && board.chip == Chip::M0) {
+            return false;
+        }
+        UartRuntime& uart = board.uart[uartChannel];
+        if (uartOffset == 0) {
+            value = board.uartBaudRegister[uartChannel];
+            return true;
+        }
+        if (uartOffset == 8) {
+            std::size_t pending = uart.txQueue.size() +
+                                  (uart.transmitting ? 1U : 0U);
+            for (const UartEvent& event : board.uartEvents[uartChannel]) {
+                pending += event.kind == UartEvent::Kind::Tx ? 1U : 0U;
+            }
+            value = pending < kUartFifoCapacity
+                        ? BITLING_UART_STATUS_TX_READY
+                        : 0U;
+            if (!uart.rxQueue.empty()) {
+                value |= BITLING_UART_STATUS_RX_AVAILABLE;
+            }
+            return true;
+        }
+        if (uartOffset == 12) {
+            if (uart.rxQueue.empty()) {
+                value = 0;
+            } else {
+                value = uart.rxQueue.front();
+                uart.rxQueue.pop_front();
+            }
+            return true;
+        }
+        return false;
+    }
+
     if (addr == BITLING_SPI0_CS) {
         value = board.spiSelected ? BITLING_SPI_CS_ACTIVE
                                   : BITLING_SPI_CS_INACTIVE;
@@ -1263,6 +1692,66 @@ bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
         value = BITLING_SPI_STATUS_READY;
         return true;
     }
+
+    if (addr >= BITLING_RF_TRX1_BASE &&
+        addr <= BITLING_RF_TRX1_BASE + 0x20U) {
+        if (board.chip == Chip::M0 || board.rfTrx1Id.empty()) {
+            return false;
+        }
+        switch (addr - BITLING_RF_TRX1_BASE) {
+        case 0x00:
+            value = board.rfFrequencyHz;
+            return true;
+        case 0x04:
+            value = board.rfBandwidthHz;
+            return true;
+        case 0x08:
+            value = board.rfPendingTransmits.size() < 16U &&
+                            (board.rfTxLength == 0 ||
+                             board.rfTxFifo.size() < board.rfTxLength)
+                        ? BITLING_RF_STATUS_TX_READY
+                        : 0U;
+            if (!board.rfRxQueue.empty()) {
+                value |= BITLING_RF_STATUS_RX_AVAILABLE;
+                if (board.rfRxQueue.front().crc_ok) {
+                    value |= BITLING_RF_STATUS_RX_VALID;
+                }
+            }
+            return true;
+        case 0x0c:
+            value = board.rfTxLength;
+            return true;
+        case 0x18:
+            value = board.rfRxQueue.empty()
+                        ? 0U
+                        : static_cast<std::uint32_t>(
+                              board.rfRxQueue.front().payload.size());
+            return true;
+        case 0x1c:
+            if (board.rfRxQueue.empty() ||
+                board.rfRxOffset >= board.rfRxQueue.front().payload.size()) {
+                value = 0;
+                return true;
+            }
+            value = board.rfRxQueue.front().payload[board.rfRxOffset++];
+            if (board.rfRxOffset ==
+                board.rfRxQueue.front().payload.size()) {
+                board.rfRxQueue.pop_front();
+                board.rfRxOffset = 0;
+                if (board.socDevices) {
+                    board.socDevices->setExternalInterrupt(
+                        !board.rfRxQueue.empty());
+                }
+            }
+            return true;
+        case 0x20:
+            value = static_cast<std::uint32_t>(board.rfRssiDbm);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     unsigned channel = 0;
     unsigned offset = 0;
     if (decodeAdcDacAddress(addr, channel, offset)) {
@@ -1291,62 +1780,95 @@ bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
             return true;
         }
     }
+
+    if (board.socDevices) {
+        return board.socDevices->readAt(addr, value, nowSamples(board));
+    }
     return false;
 }
 
-bool Desk::Impl::write(std::uint32_t addr, std::uint32_t value) {
-    if (activeBoard == nullptr || (addr & 0x3U) != 0U) {
+bool Desk::Impl::write(Board& board, std::uint32_t addr,
+                       std::uint32_t value) {
+    if ((addr & 0x3U) != 0U) {
         return false;
     }
-    Board& board = *activeBoard;
     if (addr == BITLING_SYS_PERSISTENT_WORD) {
         board.flashDataWord = value;
         return true;
     }
-    if (addr == BITLING_GPIO_DIRECTION || addr == BITLING_GPIO_OUTPUT ||
-        addr == BITLING_GPIO_DIRECTION_HIGH ||
-        addr == BITLING_GPIO_OUTPUT_HIGH) {
-        const bool high = addr == BITLING_GPIO_DIRECTION_HIGH ||
-                          addr == BITLING_GPIO_OUTPUT_HIGH;
-        if (high && board.chip != Chip::DSP1) {
-            return false;
-        }
-        if (addr == BITLING_GPIO_DIRECTION) {
-            board.gpioDirection =
-                (board.gpioDirection & 0xffff0000U) | (value & 0xffffU);
-        } else if (addr == BITLING_GPIO_DIRECTION_HIGH) {
-            board.gpioDirection =
-                (board.gpioDirection & 0xffffU) | ((value & 0xffffU) << 16);
-        } else if (addr == BITLING_GPIO_OUTPUT) {
-            board.gpioOutput =
-                (board.gpioOutput & 0xffff0000U) | (value & 0xffffU);
-        } else if (addr == BITLING_GPIO_OUTPUT_HIGH) {
-            board.gpioOutput =
-                (board.gpioOutput & 0xffffU) | ((value & 0xffffU) << 16);
-        }
+
+    constexpr std::uint64_t bankMask = 0xffffULL;
+    if (addr == BITLING_GPIO_DIRECTION ||
+        addr == BITLING_GPIO_OUTPUT) {
+        auto& target = addr == BITLING_GPIO_DIRECTION ? board.gpioDirection
+                                                      : board.gpioOutput;
+        target = (target & ~bankMask) | (value & 0xffffU);
         board.gpioEvents.push_back(
             {eventSample(board), board.gpioDirection, board.gpioOutput});
         return true;
     }
-    if (addr == BITLING_UART0_BAUD) {
-        board.uartBaudRegister = value;
-        board.uartEvents.push_back(
-            {eventSample(board), UartEvent::Kind::Baud, value});
-        return true;
-    }
-    if (addr == BITLING_UART0_TX) {
-        std::size_t pending = board.uart.txQueue.size() +
-                              (board.uart.transmitting ? 1U : 0U);
-        for (const UartEvent& event : board.uartEvents) {
-            pending += event.kind == UartEvent::Kind::Tx ? 1U : 0U;
-        }
-        if (pending >= kUartFifoCapacity) {
+    if (addr == BITLING_GPIO_DIRECTION_HIGH ||
+        addr == BITLING_GPIO_OUTPUT_HIGH) {
+        if (board.chip == Chip::M0) {
             return false;
         }
-        board.uartEvents.push_back(
-            {eventSample(board), UartEvent::Kind::Tx, value & 0xffU});
+        const unsigned shift = 16;
+        const std::uint64_t mask = bankMask << shift;
+        auto& target = addr == BITLING_GPIO_DIRECTION_HIGH
+                           ? board.gpioDirection
+                           : board.gpioOutput;
+        target = (target & ~mask) |
+                 (static_cast<std::uint64_t>(value & 0xffffU) << shift);
+        board.gpioEvents.push_back(
+            {eventSample(board), board.gpioDirection, board.gpioOutput});
         return true;
     }
+    if (addr == BITLING_GPIO_DIRECTION_HIGH2 ||
+        addr == BITLING_GPIO_OUTPUT_HIGH2) {
+        if (board.chip != Chip::SOC1) {
+            return false;
+        }
+        constexpr unsigned shift = 32;
+        constexpr std::uint64_t mask = bankMask << shift;
+        auto& target = addr == BITLING_GPIO_DIRECTION_HIGH2
+                           ? board.gpioDirection
+                           : board.gpioOutput;
+        target = (target & ~mask) |
+                 (static_cast<std::uint64_t>(value & 0xffffU) << shift);
+        board.gpioEvents.push_back(
+            {eventSample(board), board.gpioDirection, board.gpioOutput});
+        return true;
+    }
+
+    unsigned uartChannel = 0;
+    unsigned uartOffset = 0;
+    if (decodeUartAddress(addr, uartChannel, uartOffset)) {
+        if (uartChannel == 1 && board.chip == Chip::M0) {
+            return false;
+        }
+        if (uartOffset == 0) {
+            board.uartBaudRegister[uartChannel] = value;
+            board.uartEvents[uartChannel].push_back(
+                {eventSample(board), UartEvent::Kind::Baud, value});
+            return true;
+        }
+        if (uartOffset == 4) {
+            UartRuntime& uart = board.uart[uartChannel];
+            std::size_t pending = uart.txQueue.size() +
+                                  (uart.transmitting ? 1U : 0U);
+            for (const UartEvent& event : board.uartEvents[uartChannel]) {
+                pending += event.kind == UartEvent::Kind::Tx ? 1U : 0U;
+            }
+            if (pending >= kUartFifoCapacity) {
+                return false;
+            }
+            board.uartEvents[uartChannel].push_back(
+                {eventSample(board), UartEvent::Kind::Tx, value & 0xffU});
+            return true;
+        }
+        return false;
+    }
+
     if (addr == BITLING_SPI0_CS) {
         const bool select = value == BITLING_SPI_CS_ACTIVE;
         if (select && !board.spiSelected) {
@@ -1371,6 +1893,56 @@ bool Desk::Impl::write(std::uint32_t addr, std::uint32_t value) {
         }
         return true;
     }
+
+    if (addr >= BITLING_RF_TRX1_BASE &&
+        addr <= BITLING_RF_TRX1_BASE + 0x20U) {
+        if (board.chip == Chip::M0 || board.rfTrx1Id.empty()) {
+            return false;
+        }
+        switch (addr - BITLING_RF_TRX1_BASE) {
+        case 0x00:
+            if (value < BITLING_RF_MIN_FREQUENCY_HZ ||
+                value > BITLING_RF_MAX_FREQUENCY_HZ) {
+                return false;
+            }
+            board.rfFrequencyHz = value;
+            return true;
+        case 0x04:
+            if (value == 0) {
+                return false;
+            }
+            board.rfBandwidthHz = value;
+            return true;
+        case 0x0c:
+            if (value > kMaximumRfPayloadBytes ||
+                !board.rfTxFifo.empty() ||
+                board.rfPendingTransmits.size() >= 16U) {
+                return false;
+            }
+            board.rfTxLength = value;
+            return true;
+        case 0x10:
+            if (board.rfTxFifo.size() >= board.rfTxLength ||
+                board.rfTxFifo.size() >= kMaximumRfPayloadBytes) {
+                return false;
+            }
+            board.rfTxFifo.push_back(static_cast<std::uint8_t>(value));
+            return true;
+        case 0x14:
+            if (value != BITLING_RF_TX_COMMIT_START ||
+                board.rfTxFifo.size() != board.rfTxLength ||
+                board.rfPendingTransmits.size() >= 16U) {
+                return false;
+            }
+            board.rfPendingTransmits.push_back(std::move(board.rfTxFifo));
+            board.rfTxFifo.clear();
+            board.rfTxLength = 0;
+            return true;
+        default:
+            return false;
+        }
+    }
+
     unsigned channel = 0;
     unsigned offset = 0;
     if (decodeAdcDacAddress(addr, channel, offset) && offset == 8) {
@@ -1384,35 +1956,47 @@ bool Desk::Impl::write(std::uint32_t addr, std::uint32_t value) {
         fifo.push_back(static_cast<std::uint16_t>(std::min(value, 4095U)));
         return true;
     }
+
+    if (board.socDevices) {
+        if (addr == soc1::kMtimeLow || addr == soc1::kMtimeHigh) {
+            return false;
+        }
+        return board.socDevices->write(addr, value);
+    }
     return false;
 }
 
-void Desk::Impl::runUartSample(Board& board, std::size_t sample,
-                               std::size_t& eventCursor, float& txVoltage) {
-    while (eventCursor < board.uartEvents.size() &&
-           board.uartEvents[eventCursor].sample <= sample) {
-        const UartEvent& event = board.uartEvents[eventCursor++];
+void Desk::Impl::runUartSample(Board& board, unsigned channel,
+                               std::size_t sample, float& txVoltage) {
+    auto& uart = board.uart.at(channel);
+    auto& events = board.uartEvents.at(channel);
+    auto& eventCursor = board.uartCursor.at(channel);
+    while (eventCursor < events.size() &&
+           events[eventCursor].sample <= sample) {
+        const UartEvent& event = events[eventCursor++];
         if (event.kind == UartEvent::Kind::Baud) {
-            const std::uint32_t previous = board.uart.baud;
-            board.uart.baud = event.value;
-            if (previous == 0 && board.uart.baud != 0) {
-                board.uart.startupSamples = 10;
+            const std::uint32_t previous = uart.baud;
+            uart.baud = event.value;
+            if (previous == 0 && uart.baud != 0) {
+                uart.startupSamples = 10;
             }
-            if (board.uart.baud == 0) {
-                board.uart.transmitting = false;
-                board.uart.txQueue.clear();
-                board.uart.startupSamples = 0;
+            if (uart.baud == 0) {
+                uart.transmitting = false;
+                uart.txQueue.clear();
+                uart.startupSamples = 0;
             }
-        } else if (board.uart.txQueue.size() < kUartFifoCapacity) {
-            board.uart.txQueue.push_back(
+        } else if (uart.txQueue.size() < kUartFifoCapacity) {
+            uart.txQueue.push_back(
                 static_cast<std::uint8_t>(event.value));
         }
     }
-    advanceUartTx(board.uart, board.uart.baud, txVoltage);
+    advanceUartTx(uart, uart.baud, txVoltage);
 }
 
-void Desk::Impl::sampleUartRx(Board& board, float rxVoltage) {
-    sampleUartReceiver(board.uart, board.uart.baud, board.powered, rxVoltage);
+void Desk::Impl::sampleUartRx(Board& board, unsigned channel,
+                              float rxVoltage) {
+    auto& uart = board.uart.at(channel);
+    sampleUartReceiver(uart, uart.baud, board.powered, rxVoltage);
 }
 
 bool Desk::Impl::spiWired(const Board& board, const Oled& oled) const {
@@ -1428,22 +2012,113 @@ bool Desk::Impl::spiWired(const Board& board, const Oled& oled) const {
            matches({board.id, Pin::Spi0Cs}, oled.cs);
 }
 
+bool Desk::Impl::spiWired(const Board& board, const Panel& panel) const {
+    const auto matches = [this](const PinRef& a, const PinRef& b) {
+        const auto aGroup = topology.groupOf.find(a);
+        const auto bGroup = topology.groupOf.find(b);
+        return aGroup != topology.groupOf.end() &&
+               bGroup != topology.groupOf.end() &&
+               aGroup->second == bGroup->second;
+    };
+    return matches({board.id, Pin::Spi0Sck}, panel.sck) &&
+           matches({board.id, Pin::Spi0Mosi}, panel.mosi) &&
+           matches({board.id, Pin::Spi0Cs}, panel.cs);
+}
+
+bool Desk::Impl::cardSlotSupplyConnected(const CardSlot& slot) const {
+    for (const auto& [id, board] : boards) {
+        (void)id;
+        if (board.chip == Chip::SOC1 && board.powered &&
+            board.group(Pin::Vcc) == slot.vccGroup) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Desk::Impl::updateBlockSlotPresence(bool preflight) {
+    for (auto& [id, slot] : cardSlots) {
+        (void)id;
+        slot.available = false;
+    }
+    for (auto& [id, board] : boards) {
+        if (!board.socDevices) {
+            continue;
+        }
+        bool present = false;
+        const PinRef blockPresent{id, Pin::BlockPresent};
+        const PinRef boardVcc{id, Pin::Vcc};
+        const PinRef boardGnd{id, Pin::Gnd};
+        const auto blockGroup = topology.groupOf.find(blockPresent);
+        const auto vccGroup = topology.groupOf.find(boardVcc);
+        const auto gndGroup = topology.groupOf.find(boardGnd);
+        if (board.powered && blockGroup != topology.groupOf.end() &&
+            vccGroup != topology.groupOf.end() &&
+            gndGroup != topology.groupOf.end()) {
+            for (auto& [slotId, slot] : cardSlots) {
+                (void)slotId;
+                if (!slot.inserted ||
+                    !cardSlotSupplyConnected(slot)) {
+                    continue;
+                }
+                const auto presentGroup = topology.groupOf.find(slot.present);
+                const auto slotVccGroup = topology.groupOf.find(slot.vcc);
+                if (presentGroup == topology.groupOf.end() ||
+                    slotVccGroup == topology.groupOf.end() ||
+                    presentGroup->second != blockGroup->second ||
+                    slotVccGroup->second != vccGroup->second ||
+                    blockGroup->second == vccGroup->second ||
+                    blockGroup->second == gndGroup->second ||
+                    vccGroup->second == gndGroup->second) {
+                    continue;
+                }
+                if (currentPins.at(blockPresent).fault ||
+                    currentPins.at(slot.present).fault ||
+                    currentPins.at(boardVcc).fault ||
+                    currentPins.at(slot.vcc).fault) {
+                    continue;
+                }
+                if (!preflight &&
+                    (topology.groups[blockGroup->second].result.voltage >=
+                         kLogicThreshold ||
+                     topology.groups[vccGroup->second].result.voltage <
+                         kLogicThreshold)) {
+                    continue;
+                }
+                present = true;
+                slot.available = true;
+            }
+        }
+        board.socDevices->setBlockSlotPresent(present);
+    }
+}
+
 void Desk::Impl::commitSpiBursts() {
     for (auto& [boardId, board] : boards) {
         (void)boardId;
         for (const SpiCommit& commit : board.spiCommits) {
-            if (commit.faulted ||
-                commit.bytes.size() != kOledFramebufferBytes) {
+            if (commit.faulted) {
                 continue;
             }
             for (auto& [oledId, oled] : oleds) {
                 (void)oledId;
-                if (!spiWired(board, oled)) {
+                if (commit.bytes.size() != kOledFramebufferBytes ||
+                    !spiWired(board, oled)) {
                     continue;
                 }
                 std::copy(commit.bytes.begin(), commit.bytes.end(),
                           oled.framebuffer.begin());
                 ++oled.frameCount;
+            }
+            for (auto& [panelId, panel] : panels) {
+                (void)panelId;
+                if (commit.bytes.size() != panel.framebuffer.size() ||
+                    !spiWired(board, panel)) {
+                    continue;
+                }
+                std::copy(commit.bytes.begin(), commit.bytes.end(),
+                          panel.framebuffer.begin());
+                ++panel.frameCount;
             }
         }
         board.spiCommits.clear();
@@ -1494,16 +2169,21 @@ void Desk::Impl::driveSample(Board& board, std::size_t sample) {
     };
     drive(Pin::Gnd, 0.0F);
     drive(Pin::Vcc, kSupplyVoltage);
-    const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
-    for (unsigned bit = 0; bit < gpioCount; ++bit) {
-        if (board.sampleGpio.direction & (1U << bit)) {
-            drive(static_cast<Pin>(bit), board.sampleGpio.output & (1U << bit)
-                                            ? kSupplyVoltage : 0.0F);
+    for (unsigned bit = 0; bit < gpioCount(board.chip); ++bit) {
+        const std::uint64_t mask = std::uint64_t{1} << bit;
+        if (board.sampleGpio.direction & mask) {
+            drive(gpioPin(bit), board.sampleGpio.output & mask
+                                    ? kSupplyVoltage
+                                    : 0.0F);
         }
     }
     float txVoltage = kSupplyVoltage;
-    runUartSample(board, sample, board.uartCursor, txVoltage);
+    runUartSample(board, 0, sample, txVoltage);
     drive(Pin::Uart0Tx, txVoltage);
+    if (board.chip != Chip::M0) {
+        runUartSample(board, 1, sample, txVoltage);
+        drive(Pin::Uart1Tx, txVoltage);
+    }
 
     const bool activity = !board.spiActivity.empty();
     const bool selected = board.spiSelected ||
@@ -1529,14 +2209,30 @@ void Desk::Impl::driveSample(Board& board, std::size_t sample) {
 
 bool Desk::Impl::resolveNetwork(std::size_t sample) {
     const auto phase = static_cast<std::uint32_t>(elapsedSamples * 13U);
-    bool conflict = topology.resolveSample(localDrivers, phase);
     if (topology.links.empty()) {
-        return conflict;
+        return topology.resolveSample(localDrivers, phase);
     }
-    // Capture the locally driven values before injecting last quantum's
-    // signals, so an incoming jumper cannot echo back as a new source.
-    topology.propagateSources(true);
+
+    // Capture outputs before injecting the previous quantum's inputs. An
+    // endpoint without a direct driver can only source a cable through an
+    // analog branch. Only that case needs a separate local DC solution.
+    const auto indirect = [&](std::size_t id) {
+        return !localDrivers[id].count && !topology.edges[id].empty();
+    };
+    const bool needsLocal = std::any_of(
+        topology.links.begin(), topology.links.end(), [&](const DelayedLink& link) {
+            return indirect(link.a) || indirect(link.b);
+        });
+    bool conflict = false;
+    if (needsLocal) {
+        conflict = topology.resolveSample(localDrivers, phase);
+        topology.propagateSources(true);
+    }
     const auto local = [&](std::size_t id) {
+        if (!needsLocal) {
+            const Drivers& drive = localDrivers[id];
+            return DelayedValue{drive.count != 0, static_cast<float>(drive.voltage())};
+        }
         const Group& group = topology.groups[id];
         return DelayedValue{group.reached && !group.result.floating,
                             group.result.voltage};
@@ -1557,7 +2253,7 @@ bool Desk::Impl::resolveNetwork(std::size_t sample) {
             incoming = true;
         }
     }
-    if (incoming) {
+    if (incoming || !needsLocal) {
         conflict = topology.resolveSample(topology.networkDrivers, phase);
     }
     return conflict;
@@ -1567,11 +2263,8 @@ void Desk::Impl::processEchoCrystals() {
     const std::size_t capacity = kEchoMaxDelaySamples + 1U;
     for (auto& [id, echo] : echoCrystals) {
         (void)id;
-        const auto voltage = [this](const PinRef& pin) {
-            return topology.groups[topology.groupOf.at(pin)].result.voltage;
-        };
-        const float delayCv = voltage(echo.delayCv);
-        const float feedbackCv = voltage(echo.feedbackCv);
+        const float delayCv = topology.groups[echo.delayGroup].result.voltage;
+        const float feedbackCv = topology.groups[echo.feedbackGroup].result.voltage;
         const auto requestedDelay = static_cast<std::uint32_t>(
             std::lround(clampVoltage(delayCv) / kSupplyVoltage *
                         static_cast<float>(kEchoMaxDelaySamples)));
@@ -1580,7 +2273,7 @@ void Desk::Impl::processEchoCrystals() {
         echo.feedback =
             std::clamp(clampVoltage(feedbackCv) / kSupplyVoltage * 0.95F,
                        0.0F, 0.95F);
-        const float input = voltage(echo.input);
+        const float input = topology.groups[echo.inputGroup].result.voltage;
         echo.delayLine[echo.writeIndex] =
             clampVoltage(input + echo.outputVoltage * echo.feedback);
         echo.writeIndex = (echo.writeIndex + 1U) % capacity;
@@ -1590,12 +2283,130 @@ void Desk::Impl::processEchoCrystals() {
     }
 }
 
+void Desk::Impl::commitRfQuantum() {
+    for (auto& [id, board] : boards) {
+        (void)id;
+        if (board.rfTrx1Id.empty()) {
+            continue;
+        }
+        rfEther.tune(board.rfTrx1Id, board.rfFrequencyHz,
+                     board.rfBandwidthHz);
+        for (auto& payload : board.rfPendingTransmits) {
+            RfAirFrame frame = rfEther.transmit(board.rfTrx1Id, payload);
+            if (rfTxCallback) {
+                rfTxCallback(std::move(frame));
+            }
+        }
+        board.rfPendingTransmits.clear();
+    }
+
+    rfEther.step();
+    for (auto& [id, board] : boards) {
+        (void)id;
+        if (board.rfTrx1Id.empty()) {
+            continue;
+        }
+        const RfSignal signal = rfEther.signal(board.rfTrx1Id);
+        board.rfRssiDbm = static_cast<std::int32_t>(std::lround(signal.rssi_dbm));
+        while (auto reception = rfEther.receive(board.rfTrx1Id)) {
+            if (board.rfRxQueue.size() < 16U) {
+                board.rfRxQueue.push_back(std::move(*reception));
+            }
+        }
+        if (board.socDevices) {
+            board.socDevices->setExternalInterrupt(!board.rfRxQueue.empty());
+        }
+    }
+    for (auto& [id, sense] : etherSenses) {
+        (void)id;
+        const RfSignal signal = rfEther.signal(sense.receiverId);
+        sense.powerMw = signal.power_mw;
+        sense.rssiDbm = signal.rssi_dbm;
+        sense.outputVoltage =
+            clampVoltage(static_cast<float>(signal.power_mw * kSupplyVoltage));
+        while (rfEther.receive(sense.receiverId)) {
+        }
+    }
+}
+
+void Desk::Impl::runCpu(Board& board) noexcept {
+    board.runError = nullptr;
+    try {
+        BoardBus bus{*this, board};
+        board.cpu.run(board.runBudget, bus);
+        if (board.cpu.debugBreakpointHit()) {
+            board.halted = true;
+        }
+    } catch (...) {
+        // Propagate on the scheduler thread after all boards have stopped.
+        board.runError = std::current_exception();
+    }
+}
+
+void Desk::Impl::computeBoards() {
+    activeBoards.clear();
+    for (auto& [id, board] : boards) {
+        (void)id;
+        board.sampleGpio = {0, board.gpioDirection, board.gpioOutput};
+        board.gpioCursor = 0;
+        board.uartCursor.fill(0);
+        if (!board.powered || board.halted) {
+            continue;
+        }
+        // Latch the previous sample before overlaying local GPIO writes.
+        board.gpioInput = readInputs(board);
+        const std::uint64_t requested =
+            static_cast<std::uint64_t>(clockHz(board.chip)) *
+                kSamplesPerQuantum +
+            board.clockRemainder;
+        const std::uint32_t budget =
+            static_cast<std::uint32_t>(requested / kSampleRateHz);
+        board.clockRemainder = requested % kSampleRateHz;
+        board.runCycleBase = board.cpu.cycles();
+        board.runBudget = budget;
+        activeBoards.push_back(&board);
+    }
+    if (activeBoards.empty()) {
+        return;
+    }
+
+    // DSPs normally consume their full budget. Run them concurrently with
+    // the shorter M0 and interrupt-driven SOC jobs on the scheduler thread.
+    const auto split = std::partition(
+        activeBoards.begin(), activeBoards.end(),
+        [](const Board* board) { return board->chip == Chip::DSP1; });
+    const std::size_t dsps = split - activeBoards.begin();
+    static const auto cores = std::max(1U, std::thread::hardware_concurrency());
+    const auto count = std::min<std::size_t>(
+        {dsps, activeBoards.size() - 1, cores - 1});
+    while (workers.size() < count) {
+        workers.emplace_back(*this);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        workers[i].target = activeBoards[i];
+        workers[i].start.release();
+    }
+    for (std::size_t i = count; i < activeBoards.size(); ++i) {
+        runCpu(*activeBoards[i]);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        workers[i].done.acquire();
+    }
+    for (Board* board : activeBoards) {
+        if (board->runError) {
+            std::rethrow_exception(board->runError);
+        }
+    }
+}
+
 void Desk::Impl::runQuantum() {
     ensureTopology();
+    updateBlockSlotPresence(true);
     const auto uartIdleHigh = [this](std::size_t group) {
         const auto& members = topology.members[group];
         return std::any_of(members.begin(), members.end(), [](const PinRef& pin) {
-            return pin.pin == Pin::Uart0Tx || pin.pin == Pin::Tx;
+            return pin.pin == Pin::Uart0Tx || pin.pin == Pin::Uart1Tx ||
+                   pin.pin == Pin::Tx;
         });
     };
     for (DelayedLink& link : topology.links) {
@@ -1609,33 +2420,23 @@ void Desk::Impl::runQuantum() {
             connection.bToAPrimed = true;
         }
     }
-    for (auto& [id, board] : boards) {
-        (void)id;
-        board.sampleGpio = {0, board.gpioDirection, board.gpioOutput};
-        board.gpioCursor = 0;
-        board.uartCursor = 0;
-        if (!board.powered || board.halted) {
-            continue;
-        }
-        // GPIO reads during the compute phase all see the previous sample.
-        board.gpioInput = readInputs(board);
-        const std::uint64_t requested =
-            static_cast<std::uint64_t>(clockHz(board.chip)) *
-                kSamplesPerQuantum +
-            board.clockRemainder;
-        const std::uint32_t budget =
-            static_cast<std::uint32_t>(requested / kSampleRateHz);
-        board.clockRemainder = requested % kSampleRateHz;
-        board.runCycleBase = board.cpu.cycles();
-        board.runBudget = budget;
-        activeBoard = &board;
-        board.cpu.run(budget, *this);
-        activeBoard = nullptr;
-        if (board.cpu.debugBreakpointHit()) {
-            board.halted = true;
-        }
-    }
+    computeBoards();
+    commitRfQuantum();
 
+    // Gather by net, then write contiguous blocks to the per-pin rings.
+    // UART observers and faults still see the exact current sample.
+    std::size_t published = 0;
+    const auto publish = [&](std::size_t end) {
+        if (published == end) {
+            return;
+        }
+        for (const PinBinding& pin : topology.pins) {
+            *pin.snapshot = topology.groups[pin.group].result;
+            pin.history->append(std::span(voltageBlocks[pin.group])
+                                    .subspan(published, end - published));
+        }
+        published = end;
+    };
     for (std::size_t sample = 0; sample < kSamplesPerQuantum; ++sample) {
         std::fill(localDrivers.begin(), localDrivers.end(), Drivers{});
         for (auto& [id, board] : boards) {
@@ -1646,7 +2447,17 @@ void Desk::Impl::runQuantum() {
             (void)id;
             float voltage = kSupplyVoltage;
             advanceUartTx(bridge.uart, bridge.baud, voltage);
-            localDrivers[topology.groupOf.at(bridge.tx)].add(voltage);
+            localDrivers[bridge.txGroup].add(voltage);
+        }
+        for (const auto& [id, sense] : etherSenses) {
+            (void)id;
+            localDrivers[sense.outputGroup].add(sense.outputVoltage);
+        }
+        for (const auto& [id, slot] : cardSlots) {
+            (void)id;
+            if (slot.inserted && cardSlotSupplyConnected(slot)) {
+                localDrivers[slot.presentGroup].add(0.0F);
+            }
         }
         for (auto input = analogInputs.begin(); input != analogInputs.end();) {
             auto& samples = input->second;
@@ -1664,8 +2475,7 @@ void Desk::Impl::runQuantum() {
         }
         for (const auto& [id, echo] : echoCrystals) {
             (void)id;
-            localDrivers[topology.groupOf.at(echo.output)].add(
-                echo.outputVoltage);
+            localDrivers[echo.outputGroup].add(echo.outputVoltage);
         }
 
         bool conflict;
@@ -1688,40 +2498,55 @@ void Desk::Impl::runQuantum() {
                 ++led.litSamples;
             }
         }
-        for (const PinBinding& pin : topology.pins) {
-            const PinSnapshot& result = topology.groups[pin.group].result;
-            *pin.snapshot = result;
-            pin.history->push(result.voltage);
+        for (std::size_t i = 0; i < topology.groups.size(); ++i) {
+            voltageBlocks[i][sample] = topology.groups[i].result.voltage;
+        }
+        if (conflict || !latchedPinFaults.empty() ||
+            sample + 1 == kSamplesPerQuantum) {
+            publish(sample + 1);
         }
         for (auto& [id, bridge] : uartBridges) {
             (void)id;
             const float rxVoltage =
-                topology.groups[topology.groupOf.at(bridge.rx)].result.voltage;
-            sampleUartReceiver(bridge.uart, bridge.baud, true, rxVoltage,
-                               &bridge.rxCallback);
+                topology.groups[bridge.rxGroup].result.voltage;
+            sampleUartReceiver(bridge.uart, bridge.baud, true, rxVoltage);
+            if (bridge.rxCallback && !bridge.uart.rxQueue.empty()) {
+                publish(sample + 1);
+                const auto byte = bridge.uart.rxQueue.front();
+                bridge.uart.rxQueue.pop_front();
+                bridge.rxCallback(byte);
+            }
         }
         processEchoCrystals();
         if (conflict) {
             latchElectricalFaults();
         }
-        for (PinSnapshot* pin : latchedPinFaults) {
-            pin->fault = NetFault::ShortCircuit;
+        if (conflict || !latchedPinFaults.empty()) {
+            for (PinSnapshot* pin : latchedPinFaults) {
+                pin->fault = NetFault::ShortCircuit;
+            }
+            for (auto& [id, board] : boards) {
+                (void)id;
+                const bool badData = board.snapshot(Pin::Spi0Sck).fault ||
+                                     board.snapshot(Pin::Spi0Mosi).fault;
+                if (board.snapshot(Pin::Spi0Cs).fault ||
+                    (badData && (board.spiSelected || !board.spiActivity.empty()))) {
+                    board.spiTransactionFaulted = true;
+                    for (SpiCommit& commit : board.spiCommits) {
+                        commit.faulted = true;
+                    }
+                }
+            }
         }
         for (auto& [id, board] : boards) {
             (void)id;
-            const bool badData = board.snapshot(Pin::Spi0Sck).fault ||
-                                 board.snapshot(Pin::Spi0Mosi).fault;
-            if (board.snapshot(Pin::Spi0Cs).fault ||
-                (badData && (board.spiSelected || !board.spiActivity.empty()))) {
-                board.spiTransactionFaulted = true;
-                for (SpiCommit& commit : board.spiCommits) {
-                    commit.faulted = true;
-                }
-            }
             const auto voltage = [&](Pin pin, unsigned channel = 0) {
                 return topology.groups[board.group(pin, channel)].result.voltage;
             };
-            sampleUartRx(board, voltage(Pin::Uart0Rx));
+            sampleUartRx(board, 0, voltage(Pin::Uart0Rx));
+            if (board.chip != Chip::M0) {
+                sampleUartRx(board, 1, voltage(Pin::Uart1Rx));
+            }
             if (!board.powered) {
                 continue;
             }
@@ -1737,14 +2562,29 @@ void Desk::Impl::runQuantum() {
             link.connection->aToB[sample] = link.localA;
             link.connection->bToA[sample] = link.localB;
         }
+        for (auto& [id, board] : boards) {
+            (void)id;
+            if (board.socDevices) {
+                board.socDevices->tickSample();
+            }
+        }
         ++elapsedSamples;
     }
 
     commitSpiBursts();
+    updateBlockSlotPresence(false);
+    for (auto& [id, board] : boards) {
+        (void)id;
+        if (board.socDevices) {
+            board.socDevices->completeQuantum();
+        }
+    }
     for (auto& [id, board] : boards) {
         (void)id;
         board.gpioEvents.clear();
-        board.uartEvents.clear();
+        for (auto& events : board.uartEvents) {
+            events.clear();
+        }
         board.spiActivity.clear();
         board.spiCommits.clear();
     }
@@ -1756,6 +2596,11 @@ Desk::Desk(Desk&&) noexcept = default;
 Desk& Desk::operator=(Desk&&) noexcept = default;
 
 std::string Desk::addBoard(std::string id, Chip chip) {
+    return addBoard(std::move(id), chip, 0);
+}
+
+std::string Desk::addBoard(std::string id, Chip chip,
+                           std::size_t socRamBytes) {
     if (id.empty()) {
         throw std::invalid_argument("board ID must not be empty");
     }
@@ -1764,7 +2609,7 @@ std::string Desk::addBoard(std::string id, Chip chip) {
     }
     const std::string result = id;
     auto [entry, inserted] =
-        impl_->boards.try_emplace(std::move(id), result, chip);
+        impl_->boards.try_emplace(std::move(id), result, chip, socRamBytes);
     (void)inserted;
     for (const PinRef& pin : impl_->allPins()) {
         if (pin.device == result) {
@@ -1821,6 +2666,127 @@ void Desk::setFlashDataWord(std::string_view boardId, std::uint32_t value) {
         throw std::out_of_range("unknown board: " + std::string(boardId));
     }
     found->second.flashDataWord = value;
+}
+
+std::vector<std::uint8_t> Desk::blockImage(std::string_view boardId) const {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    if (!board->second.socDevices) {
+        return {};
+    }
+    const auto image = board->second.socDevices->blockImage();
+    return {image.begin(), image.end()};
+}
+
+bool Desk::restoreBlockImage(std::string_view boardId,
+                             std::span<const std::uint8_t> image) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    return board->second.socDevices &&
+           board->second.socDevices->restoreBlockImage(image);
+}
+
+bool Desk::blockDirty(std::string_view boardId) const {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    return board->second.socDevices &&
+           board->second.socDevices->blockDirty();
+}
+
+void Desk::clearBlockDirty(std::string_view boardId) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    if (board->second.socDevices) {
+        board->second.socDevices->clearBlockDirty();
+    }
+}
+
+std::string Desk::addRfTrx1(std::string id, RfPosition position) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    RfTrx1 radio;
+    radio.id = id;
+    radio.position = position;
+    impl_->rfEther.addTrx1(std::move(radio));
+    impl_->rfModules.emplace(id, RfModule{id, {}});
+    return id;
+}
+
+void Desk::attachRfTrx1(std::string_view boardId, std::string_view radioId) {
+    const auto board = impl_->boards.find(boardId);
+    if (board == impl_->boards.end()) {
+        throw std::out_of_range("unknown board: " + std::string(boardId));
+    }
+    const auto module = impl_->rfModules.find(radioId);
+    if (module == impl_->rfModules.end()) {
+        throw std::out_of_range("unknown RF-TRX1: " + std::string(radioId));
+    }
+    if (board->second.chip == Chip::M0) {
+        throw std::invalid_argument("RF-TRX1 requires a DSP1 or SOC1 board");
+    }
+    if (!board->second.rfTrx1Id.empty() ||
+        (!module->second.board.empty() && module->second.board != boardId)) {
+        throw std::invalid_argument("RF-TRX1 is already attached");
+    }
+    board->second.rfTrx1Id = radioId;
+    module->second.board = boardId;
+    const RfTrx1 config = impl_->rfEther.trx1(radioId);
+    board->second.rfFrequencyHz = config.frequency_hz;
+    board->second.rfBandwidthHz = config.bandwidth_hz;
+}
+
+void Desk::setRfPosition(std::string_view radioId, RfPosition position) {
+    const auto radio = impl_->rfModules.find(radioId);
+    if (radio != impl_->rfModules.end()) {
+        impl_->rfEther.setPosition(radioId, position);
+        return;
+    }
+    setEtherSensePosition(radioId, position);
+}
+
+std::string Desk::addEtherSense(std::string id, RfPosition position) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    EtherSense sense;
+    sense.id = id;
+    sense.receiverId = std::string("@ether-sense:") + id;
+    sense.output = {id, Pin::A};
+    sense.position = position;
+    RfTrx1 receiver;
+    receiver.id = sense.receiverId;
+    receiver.position = position;
+    receiver.frequency_hz = BITLING_RF_DEFAULT_FREQUENCY_HZ;
+    receiver.bandwidth_hz = BITLING_RF_DEFAULT_BANDWIDTH_HZ;
+    impl_->rfEther.addTrx1(std::move(receiver));
+    impl_->etherSenses.emplace(id, std::move(sense));
+    impl_->ensureHistory({id, Pin::A});
+    impl_->topologyDirty = true;
+    return id;
+}
+
+void Desk::setEtherSensePosition(std::string_view id, RfPosition position) {
+    const auto sense = impl_->etherSenses.find(id);
+    if (sense == impl_->etherSenses.end()) {
+        throw std::out_of_range("unknown ether_sense: " + std::string(id));
+    }
+    impl_->rfEther.setPosition(sense->second.receiverId, position);
+    sense->second.position = position;
+}
+
+RfEther& Desk::rfEther() noexcept { return impl_->rfEther; }
+
+void Desk::setRfTxCallback(std::function<void(RfAirFrame)> callback) {
+    impl_->rfTxCallback = std::move(callback);
 }
 
 std::string Desk::addUartBridge(std::string id, std::uint32_t baudHz) {
@@ -1884,6 +2850,9 @@ std::string Desk::addChronoCell(std::string id,
     impl_->chronos.emplace(
         std::move(id),
         ChronoCell{result, initialElapsedSeconds, initialUnixEpochSeconds});
+    impl_->ensureHistory({result, Pin::Scl});
+    impl_->ensureHistory({result, Pin::Sda});
+    impl_->ensureHistory({result, Pin::Gnd});
     return result;
 }
 
@@ -1993,9 +2962,8 @@ void Desk::debugStep(std::string_view boardId) {
     board.halted = true;
     board.runCycleBase = board.cpu.cycles();
     board.runBudget = 0;
-    impl_->activeBoard = &board;
-    board.cpu.debugStep(*impl_);
-    impl_->activeBoard = nullptr;
+    Desk::Impl::BoardBus bus{*impl_, board};
+    board.cpu.debugStep(bus);
 }
 
 bool Desk::setBreakpoint(std::string_view boardId, std::uint32_t address,
@@ -2095,6 +3063,130 @@ std::string Desk::addOled(std::string id) {
     impl_->ensureHistory({id, Pin::Cs});
     impl_->topologyDirty = true;
     return result;
+}
+
+std::string Desk::addPanel(std::string id, std::uint32_t width,
+                           std::uint32_t height) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    const std::uint64_t pixels =
+        static_cast<std::uint64_t>(width) * height;
+    if (width == 0 || height == 0 ||
+        pixels > kMaximumPanelBytes / 2U) {
+        throw std::invalid_argument("panel dimensions are empty or too large");
+    }
+    const std::uint64_t bytes = pixels * 2U;
+    Panel panel;
+    panel.id = id;
+    panel.sck = {id, Pin::Sck};
+    panel.mosi = {id, Pin::Mosi};
+    panel.cs = {id, Pin::Cs};
+    panel.width = width;
+    panel.height = height;
+    panel.framebuffer.resize(static_cast<std::size_t>(bytes), 0);
+    impl_->panels.emplace(id, std::move(panel));
+    impl_->ensureHistory({id, Pin::Sck});
+    impl_->ensureHistory({id, Pin::Mosi});
+    impl_->ensureHistory({id, Pin::Cs});
+    impl_->topologyDirty = true;
+    return id;
+}
+
+std::string Desk::addKeyboardMatrix(std::string id) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    KeyboardMatrix matrix;
+    matrix.id = id;
+    for (unsigned row = 0; row < kKeyboardRows; ++row) {
+        const Pin pin = static_cast<Pin>(
+            static_cast<unsigned>(Pin::Row0) + row);
+        matrix.rows[row] = {id, pin};
+    }
+    for (unsigned column = 0; column < kKeyboardColumns; ++column) {
+        const Pin pin = static_cast<Pin>(
+            static_cast<unsigned>(Pin::Column0) + column);
+        matrix.columns[column] = {id, pin};
+    }
+    impl_->keyboardMatrices.emplace(id, std::move(matrix));
+    const auto& stored = impl_->keyboardMatrices.at(id);
+    for (const PinRef& pin : stored.columns) {
+        impl_->ensureHistory(pin);
+    }
+    for (const PinRef& pin : stored.rows) {
+        impl_->ensureHistory(pin);
+    }
+    impl_->topologyDirty = true;
+    return id;
+}
+
+void Desk::pressKey(std::string_view id, unsigned row, unsigned column) {
+    if (row >= kKeyboardRows || column >= kKeyboardColumns) {
+        throw std::out_of_range("keyboard matrix row or column is out of range");
+    }
+    const auto matrix = impl_->keyboardMatrices.find(id);
+    if (matrix == impl_->keyboardMatrices.end()) {
+        throw std::out_of_range("unknown keyboard matrix: " + std::string(id));
+    }
+    const std::size_t index = row * kKeyboardColumns + column;
+    if (!matrix->second.keys[index]) {
+        matrix->second.keys[index] = true;
+        impl_->clearLatchedFaults();
+        impl_->topologyDirty = true;
+    }
+}
+
+void Desk::releaseKey(std::string_view id, unsigned row, unsigned column) {
+    if (row >= kKeyboardRows || column >= kKeyboardColumns) {
+        throw std::out_of_range("keyboard matrix row or column is out of range");
+    }
+    const auto matrix = impl_->keyboardMatrices.find(id);
+    if (matrix == impl_->keyboardMatrices.end()) {
+        throw std::out_of_range("unknown keyboard matrix: " + std::string(id));
+    }
+    const std::size_t index = row * kKeyboardColumns + column;
+    if (matrix->second.keys[index]) {
+        matrix->second.keys[index] = false;
+        impl_->clearLatchedFaults();
+        impl_->topologyDirty = true;
+    }
+}
+
+std::string Desk::addCardSlot(std::string id, bool inserted) {
+    if (id.empty() || impl_->hasId(id)) {
+        throw std::invalid_argument("empty or duplicate component ID: " + id);
+    }
+    CardSlot slot;
+    slot.id = id;
+    slot.present = {id, Pin::Present};
+    slot.vcc = {id, Pin::Vcc};
+    for (unsigned index = 0; index < slot.contacts.size(); ++index) {
+        slot.contacts[index] = {
+            id, static_cast<Pin>(static_cast<unsigned>(Pin::Contact2) + index)};
+    }
+    slot.inserted = inserted;
+    impl_->cardSlots.emplace(id, std::move(slot));
+    const auto& stored = impl_->cardSlots.at(id);
+    impl_->ensureHistory(stored.present);
+    impl_->ensureHistory(stored.vcc);
+    for (const PinRef& pin : stored.contacts) {
+        impl_->ensureHistory(pin);
+    }
+    impl_->topologyDirty = true;
+    return id;
+}
+
+void Desk::setCardInserted(std::string_view id, bool inserted) {
+    const auto slot = impl_->cardSlots.find(id);
+    if (slot == impl_->cardSlots.end()) {
+        throw std::out_of_range("unknown card slot: " + std::string(id));
+    }
+    if (slot->second.inserted != inserted) {
+        slot->second.inserted = inserted;
+        impl_->ensureTopology();
+        impl_->updateBlockSlotPresence(true);
+    }
 }
 
 std::string Desk::addButton(std::string id) {
@@ -2208,13 +3300,42 @@ void Desk::setEntangledChannel(std::string_view id, std::string channelId) {
 
 void Desk::removeComponent(std::string_view id) {
     const std::string key(id);
-    const bool removed = impl_->resistors.erase(key) + impl_->leds.erase(key) +
-                        impl_->oleds.erase(key) + impl_->buttons.erase(key) +
-                        impl_->pads.erase(key) + impl_->chronos.erase(key) +
-                        impl_->potentiometers.erase(key) +
-                        impl_->echoCrystals.erase(key) +
-                        impl_->entangledPins.erase(key) +
-                        impl_->uartBridges.erase(key) != 0;
+    bool removed = false;
+    if (const auto radio = impl_->rfModules.find(key);
+        radio != impl_->rfModules.end()) {
+        if (!radio->second.board.empty()) {
+            const auto board = impl_->boards.find(radio->second.board);
+            if (board != impl_->boards.end()) {
+                board->second.rfTrx1Id.clear();
+                board->second.rfTxFifo.clear();
+                board->second.rfPendingTransmits.clear();
+                board->second.rfRxQueue.clear();
+                board->second.rfRxOffset = 0;
+                if (board->second.socDevices) {
+                    board->second.socDevices->setExternalInterrupt(false);
+                }
+            }
+        }
+        impl_->rfEther.removeTrx1(key);
+        impl_->rfModules.erase(radio);
+        removed = true;
+    }
+    if (const auto sense = impl_->etherSenses.find(key);
+        sense != impl_->etherSenses.end()) {
+        impl_->rfEther.removeTrx1(sense->second.receiverId);
+        impl_->etherSenses.erase(sense);
+        removed = true;
+    }
+    removed = impl_->resistors.erase(key) + impl_->leds.erase(key) +
+                  impl_->oleds.erase(key) + impl_->panels.erase(key) +
+                  impl_->keyboardMatrices.erase(key) +
+                  impl_->cardSlots.erase(key) + impl_->buttons.erase(key) +
+                  impl_->pads.erase(key) + impl_->chronos.erase(key) +
+                  impl_->potentiometers.erase(key) +
+                  impl_->echoCrystals.erase(key) +
+                  impl_->entangledPins.erase(key) +
+                  impl_->uartBridges.erase(key) != 0 ||
+              removed;
     if (!removed) {
         throw std::out_of_range("unknown component: " + key);
     }
@@ -2243,6 +3364,8 @@ void Desk::removeComponent(std::string_view id) {
         }
     }
     impl_->topologyDirty = true;
+    impl_->ensureTopology();
+    impl_->updateBlockSlotPresence(true);
 }
 
 namespace {
@@ -2283,12 +3406,14 @@ void addConnection(DeskImpl& impl, PinRef a, PinRef b, ConnectionKind kind) {
     connection.kind = kind;
     connection.interboard = interboard;
     if (interboard && connection.a.device == ownerA &&
-        connection.a.pin == Pin::Uart0Tx) {
+        (connection.a.pin == Pin::Uart0Tx ||
+         connection.a.pin == Pin::Uart1Tx)) {
         connection.aToB.fill({true, kSupplyVoltage});
         connection.aToBPrimed = true;
     }
     if (interboard && connection.b.device == ownerB &&
-        connection.b.pin == Pin::Uart0Tx) {
+        (connection.b.pin == Pin::Uart0Tx ||
+         connection.b.pin == Pin::Uart1Tx)) {
         connection.bToA.fill({true, kSupplyVoltage});
         connection.bToAPrimed = true;
     }
@@ -2426,6 +3551,42 @@ OledSnapshot Desk::oled(std::string_view id) const {
     }
     return {found->second.id, found->second.framebuffer,
             found->second.frameCount};
+}
+
+PanelSnapshot Desk::panel(std::string_view id) const {
+    const auto found = impl_->panels.find(id);
+    if (found == impl_->panels.end()) {
+        throw std::out_of_range("unknown panel: " + std::string(id));
+    }
+    return {found->second.id, found->second.width, found->second.height,
+            found->second.framebuffer, found->second.frameCount};
+}
+
+KeyboardMatrixSnapshot Desk::keyboardMatrix(std::string_view id) const {
+    const auto found = impl_->keyboardMatrices.find(id);
+    if (found == impl_->keyboardMatrices.end()) {
+        throw std::out_of_range("unknown keyboard matrix: " + std::string(id));
+    }
+    return {found->second.id, found->second.keys};
+}
+
+EtherSenseSnapshot Desk::etherSense(std::string_view id) const {
+    const auto found = impl_->etherSenses.find(id);
+    if (found == impl_->etherSenses.end()) {
+        throw std::out_of_range("unknown ether_sense: " + std::string(id));
+    }
+    return {found->second.id, found->second.position,
+            found->second.powerMw, found->second.rssiDbm,
+            found->second.outputVoltage};
+}
+
+CardSlotSnapshot Desk::cardSlot(std::string_view id) const {
+    const auto found = impl_->cardSlots.find(id);
+    if (found == impl_->cardSlots.end()) {
+        throw std::out_of_range("unknown card slot: " + std::string(id));
+    }
+    return {found->second.id, found->second.inserted,
+            found->second.available};
 }
 
 ButtonSnapshot Desk::button(std::string_view id) const {

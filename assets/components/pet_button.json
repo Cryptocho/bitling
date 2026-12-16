@@ -1,0 +1,25 @@
+{
+  "id": "pet_button",
+  "mesh": "pet_button.glb",
+  "pins": [
+    "pin_0",
+    "pin_1"
+  ],
+  "anchors": {
+    "pin_0": [
+      -0.0254,
+      0,
+      0
+    ],
+    "pin_1": [
+      0.0254,
+      0,
+      0
+    ],
+    "ctrl_btn_0": [
+      0,
+      0.142,
+      0
+    ]
+  }
+}

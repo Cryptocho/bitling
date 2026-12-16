@@ -1,0 +1,19 @@
+{
+  "id": "entangled_pin",
+  "mesh": "entangled_pin.glb",
+  "pins": [
+    "pin_0"
+  ],
+  "anchors": {
+    "pin_0": [
+      0,
+      0,
+      0
+    ],
+    "led_0": [
+      0,
+      0.0745,
+      0
+    ]
+  }
+}

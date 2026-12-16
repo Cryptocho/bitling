@@ -1,0 +1,37 @@
+{
+  "id": "radio_case",
+  "mesh": "radio_case.glb",
+  "pins": [],
+  "anchors": {
+    "cutout_sound_0": [
+      -0.1651,
+      0.11,
+      -0.0889
+    ],
+    "cutout_display_0": [
+      0.0889,
+      0.11,
+      -0.0762
+    ],
+    "cutout_port_0": [
+      0.2159,
+      0.11,
+      0.1143
+    ],
+    "cutout_ctrl_0": [
+      -0.1651,
+      0.11,
+      0.1143
+    ],
+    "cutout_ctrl_1": [
+      0.0635,
+      0.11,
+      0.1143
+    ],
+    "board_mount": [
+      0,
+      0,
+      0
+    ]
+  }
+}

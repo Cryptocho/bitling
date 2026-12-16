@@ -8,13 +8,17 @@
 
 namespace bitling {
 
-enum class Chip { M0, DSP1 };
+enum class Chip { M0, DSP1, SOC1 };
 
 class Mmio {
 public:
     virtual ~Mmio() = default;
     virtual bool read(std::uint32_t addr, std::uint32_t& value) = 0;
     virtual bool write(std::uint32_t addr, std::uint32_t value) = 0;
+    // Raw architectural mip bits asserted by CLINT/PLIC-like devices.
+    virtual std::uint32_t pendingInterrupts() const { return 0; }
+    // Deterministic CLINT mtime unit used by the time/timeh CSRs.
+    virtual std::uint64_t time() const { return 0; }
 };
 
 struct DebugBreakpoint {
@@ -30,6 +34,7 @@ struct DebugBreakpoint {
 class Cpu {
 public:
     explicit Cpu(Chip chip);
+    Cpu(Chip chip, std::size_t socRamBytes);
     ~Cpu();
     Cpu(Cpu&&) noexcept;
     Cpu& operator=(Cpu&&) noexcept;

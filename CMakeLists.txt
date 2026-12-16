@@ -5,19 +5,41 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 add_library(bitling_sim STATIC
     src/sim/cpu.cpp
+    src/sim/circuit.cpp
+    src/sim/systems_layout.cpp
     src/sim/desk.cpp
+    src/sim/ether.cpp
+    src/sim/parts.cpp
+    src/sim/soc_devices.cpp
+    src/sim/wave_units.cpp
 )
 target_include_directories(bitling_sim PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/firmware/sdk"
 )
 target_compile_options(bitling_sim PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(bitling_sim PRIVATE Threads::Threads)
 
 add_subdirectory(firmware)
 
 include(CTest)
+add_subdirectory(src/daemon)
+
+add_library(bitling_workbench_session STATIC src/workbench/session.cpp)
+target_include_directories(bitling_workbench_session
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(bitling_workbench_session
+    PUBLIC bitling_daemon_runtime bitling_sim
+)
+target_compile_options(bitling_workbench_session PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
 if(BUILD_TESTING)
     add_executable(bitling_cpu_tests tests/cpu.cpp)
     target_link_libraries(bitling_cpu_tests PRIVATE bitling_sim)
@@ -34,6 +56,92 @@ if(BUILD_TESTING)
     target_compile_options(bitling_fantasy_tests PRIVATE
         -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME fantasy COMMAND bitling_fantasy_tests)
+
+    add_executable(test_circuit tests/circuit.cpp)
+    target_link_libraries(test_circuit PRIVATE bitling_sim)
+    target_compile_options(test_circuit PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_dependencies(test_circuit bitling_firmware_synth bitling_firmware_pet)
+    add_test(NAME circuit
+        COMMAND test_circuit
+            "${PROJECT_BINARY_DIR}/firmware/synth.elf"
+            "${PROJECT_BINARY_DIR}/firmware/pet.elf")
+
+    add_executable(bitling_living_desk_tests tests/living_desk.cpp)
+    target_link_libraries(bitling_living_desk_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_living_desk_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_dependencies(bitling_living_desk_tests
+        bitling_firmware_scope
+        bitling_firmware_synth
+        bitling_firmware_pet
+        bitling_firmware_motherboard
+        bitling_firmware_terminal
+        bitling_firmware_radio
+    )
+    add_test(NAME living_desk
+        COMMAND bitling_living_desk_tests
+            "${PROJECT_BINARY_DIR}/firmware/scope.elf"
+            "${PROJECT_BINARY_DIR}/firmware/synth.elf"
+            "${PROJECT_BINARY_DIR}/firmware/pet.elf"
+            "${PROJECT_BINARY_DIR}/firmware/motherboard.elf"
+            "${PROJECT_BINARY_DIR}/firmware/terminal.elf"
+            "${PROJECT_BINARY_DIR}/firmware/radio.elf")
+
+    add_executable(bitling_systems_tests tests/systems.cpp)
+    target_link_libraries(bitling_systems_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_systems_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_dependencies(bitling_systems_tests
+        bitling_firmware_motherboard
+        bitling_firmware_terminal
+        bitling_firmware_radio
+    )
+    add_test(NAME systems
+        COMMAND bitling_systems_tests
+            "${PROJECT_BINARY_DIR}/firmware/motherboard.elf"
+            "${PROJECT_BINARY_DIR}/firmware/terminal.elf"
+            "${PROJECT_BINARY_DIR}/firmware/radio.elf")
+
+    add_executable(bitling_ether_tests tests/ether.cpp)
+    target_link_libraries(bitling_ether_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_ether_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME ether COMMAND bitling_ether_tests)
+
+    add_executable(bitling_soc_devices_tests tests/soc_devices.cpp)
+    target_link_libraries(bitling_soc_devices_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_soc_devices_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME soc_devices COMMAND bitling_soc_devices_tests)
+
+    add_executable(bitling_parts_tests tests/parts.cpp)
+    target_link_libraries(bitling_parts_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_parts_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME parts COMMAND bitling_parts_tests)
+
+    add_executable(bitling_wave_units_tests tests/wave_units.cpp)
+    target_link_libraries(bitling_wave_units_tests PRIVATE bitling_sim)
+    target_compile_options(bitling_wave_units_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME wave_units COMMAND bitling_wave_units_tests)
+
+    add_executable(bitling_session_tests tests/session.cpp)
+    target_link_libraries(bitling_session_tests PRIVATE bitling_workbench_session)
+    target_compile_options(bitling_session_tests PRIVATE
+        -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_dependencies(bitling_session_tests
+        bitling_firmware_uart
+        bitling_firmware_scope
+        bitling_firmware_synth
+        bitling_firmware_pet
+    )
+    add_test(NAME session
+        COMMAND bitling_session_tests
+            "${PROJECT_BINARY_DIR}/firmware/uart.elf"
+            "${PROJECT_BINARY_DIR}/firmware/scope.elf"
+            "${PROJECT_BINARY_DIR}/firmware/synth.elf"
+            "${PROJECT_BINARY_DIR}/firmware/pet.elf")
 
     add_executable(bitling_m0_tests tests/m0_e2e.cpp)
     target_link_libraries(bitling_m0_tests PRIVATE bitling_sim)

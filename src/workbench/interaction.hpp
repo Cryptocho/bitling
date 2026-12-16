@@ -5,85 +5,91 @@
 #include <wyrm/core/extent.hpp>
 #include <wyrm/core/input.hpp>
 
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace bitling::workbench {
 
+class Session;
+
 struct BoardHit final {
-    Pad pad{};
+    sim::Pad pad{};
     glm::vec3 localPoint{};
     glm::vec3 worldPoint{};
     float distance = 0.0f;
 };
 
+struct InteractionFeedback final {
+    std::optional<glm::vec3> sizzlePosition;
+};
+
 class WorkbenchInput final {
 public:
     // Pointer coordinates and viewport use Wyrm's framebuffer-pixel convention.
-    void update(const wyrm::core::InputState& input, wyrm::core::Extent2D viewport,
-                float deltaSeconds, Circuit& circuit, ViewState& state);
+    [[nodiscard]] InteractionFeedback update(
+        const wyrm::core::InputState& input, wyrm::core::Extent2D viewport,
+        float deltaSeconds, Session& session, bool connected, ViewState& state);
 
     [[nodiscard]] static std::optional<BoardHit> pickBoard(
-        const wyrm::render3d::Camera& camera, const std::array<glm::mat4, kBoardCount>& boards,
-        const std::array<bool, kBoardCount>& underside, wyrm::core::Extent2D viewport,
-        glm::vec2 pixel);
-    [[nodiscard]] static glm::vec3 padWorld(const ViewState& state, Pad pad);
+        const wyrm::render3d::Camera& camera, const ViewState& state,
+        wyrm::core::Extent2D viewport, glm::vec2 pixel);
+    [[nodiscard]] static glm::vec3 padWorld(const ViewState& state,
+                                            const sim::Pad& pad);
+    [[nodiscard]] static std::optional<sim::Pad> scopeAdcPad(
+        const sim::Layout& layout);
 
-    void selectTool(Tool tool, Circuit& circuit, ViewState& state);
-    void selectPlaceKind(std::string kind, ViewState& state);
+    void selectTool(Tool tool, ViewState& state);
+    void nextPart(ViewState& state);
+    void nextBoard(ViewState& state);
     void toggleCaseMode(ViewState& state);
-    void flipSelectedBoard(Circuit& circuit, ViewState& state);
-    void toggleSelectedPower(Circuit& circuit, ViewState& state);
+    void flipSelectedBoard(bool connected, ViewState& state);
+    void toggleSelectedPower(Session& session, bool connected, ViewState& state);
+    void setKeyboardFocus(bool focused, Session& session, bool connected,
+                          ViewState& state);
+    [[nodiscard]] bool keyboardFocused() const noexcept;
     void resetCamera(ViewState& state);
 
-    // The small ImGui panel consumes pointer presses inside its reserved top-left area.
     void setUiPointerCaptured(bool captured) noexcept;
 
 private:
-    enum class Gesture : std::uint8_t { None, DragBoard, Iron, Wire, Button };
+    enum class Gesture : std::uint8_t {
+        None,
+        DragBoard,
+        Place,
+        Iron,
+        Wire,
+        Probe,
+        Button,
+        KeyboardKey,
+        Pot,
+    };
 
-    void initCamera(const wyrm::render3d::Camera& camera);
-    void updateCameraFromOrbit(ViewState& state);
-    void updateBoardTransform(ViewState& state, std::uint8_t board, glm::vec3 position);
-    void initializeBoardAngles(const ViewState& state);
-    void beginFlip(ViewState& state, std::uint8_t board, bool underside);
-    void beginFocus(ViewState& state, std::uint8_t board);
-    void updateAnimations(float dt, ViewState& state);
-    void handleKeys(const wyrm::core::InputState& input, Circuit& circuit, ViewState& state);
-    [[nodiscard]] std::optional<ComponentPlacement> buttonAtScreen(
-        const Circuit& circuit, const ViewState& state, wyrm::core::Extent2D viewport,
-        glm::vec2 pixel) const;
-    [[nodiscard]] std::optional<glm::vec3> floorPoint(
-        const wyrm::render3d::Camera& camera, wyrm::core::Extent2D viewport,
-        glm::vec2 pixel) const;
-    void cancelGesture(Circuit& circuit, ViewState& state);
+    struct ControlHit final {
+        sim::Part part;
+        glm::vec3 worldPoint{};
+        float distance = 0.0f;
+    };
 
-    bool cameraInitialized_ = false;
-    bool uiPointerCaptured_ = false;
-    bool dragMoved_ = false;
-    float yaw_ = 0.0f;
-    float elevation_ = glm::radians(54.0f);
-    float distance_ = 1.56f;
-    float aspect_ = 16.0f / 9.0f;
-    std::uint8_t placeRotation_ = 0;
-    bool boardAnglesInitialized_ = false;
-    std::array<float, kBoardCount> boardAngles_{};
-    glm::vec3 target_{-0.02f, 0.0675f, 0.005f};
-    glm::vec2 pressPosition_{};
-    glm::vec3 dragOffset_{};
-    double elapsed_ = 0.0;
-    double lastClickTime_ = -1.0;
-    glm::vec2 lastClickPosition_{};
-    std::optional<std::uint8_t> draggedBoard_{};
-    std::optional<Pad> activePad_{};
-    std::optional<std::string> heldButton_{};
+    struct KeyboardHit final {
+        sim::Part part;
+        unsigned row = 0;
+        unsigned column = 0;
+        glm::vec3 worldPoint{};
+        float distance = 0.0f;
+    };
+
     struct FlipAnimation final {
-        std::uint8_t board = 0;
-        float elapsed = 0.0f;
+        std::string board;
+        sim::Transform baseTransform{};
         float fromAngle = 0.0f;
         float toAngle = 0.0f;
-        glm::vec3 position{};
+        float elapsed = 0.0f;
+        bool fromUnderside = false;
+        bool toUnderside = false;
     };
+
     struct CameraAnimation final {
         float elapsed = 0.0f;
         glm::vec3 fromTarget{};
@@ -95,9 +101,73 @@ private:
         float fromElevation = 0.0f;
         float toElevation = 0.0f;
     };
-    std::optional<FlipAnimation> flipAnimation_{};
-    std::optional<CameraAnimation> cameraAnimation_{};
+
+    struct HostKeyState final {
+        std::string part;
+        unsigned row = 0;
+        unsigned column = 0;
+        double pressedAt = 0.0;
+        bool releasePending = false;
+    };
+
+    void initCamera(const wyrm::render3d::Camera& camera);
+    void updateCameraFromOrbit(ViewState& state);
+    void updateAnimations(float dt, Session& session, bool connected,
+                          ViewState& state);
+    void beginFlip(ViewState& state, std::string_view board, bool underside);
+    void beginFocus(ViewState& state, std::string_view board);
+    void handleKeys(const wyrm::core::InputState& input, Session& session,
+                    bool connected, ViewState& state);
+    void releasePendingKeyboard(Session& session, bool connected,
+                                ViewState& state);
+    [[nodiscard]] std::optional<ControlHit> controlAtScreen(
+        const ViewState& state, wyrm::core::Extent2D viewport, glm::vec2 pixel,
+        std::string_view kind, float capHeight, float radius) const;
+    [[nodiscard]] std::optional<KeyboardHit> keyboardAtScreen(
+        const ViewState& state, wyrm::core::Extent2D viewport,
+        glm::vec2 pixel) const;
+    [[nodiscard]] std::optional<glm::vec3> floorPoint(
+        const wyrm::render3d::Camera& camera, wyrm::core::Extent2D viewport,
+        glm::vec2 pixel) const;
+    [[nodiscard]] bool apply(Session& session, ViewState& state,
+                             const daemon::Command& command,
+                             std::string_view accepted,
+                             std::string_view rejected) const;
+    void cancelGesture(Session& session, bool connected, ViewState& state);
+
+    bool cameraInitialized_ = false;
+    bool uiPointerCaptured_ = false;
+    bool gestureMoved_ = false;
+    float yaw_ = 0.0f;
+    float elevation_ = glm::radians(53.0f);
+    float distance_ = 2.4f;
+    float aspect_ = 16.0f / 9.0f;
+    std::uint8_t placeRotation_ = 0;
+    glm::vec3 target_{-0.02f, 0.105f, -0.26f};
+    glm::vec2 pressPosition_{};
+    glm::vec2 lastClickPosition_{};
+    glm::vec3 dragOffset_{};
+    double elapsed_ = 0.0;
+    double lastClickTime_ = -1.0;
+    std::string lastClickBoard_;
+    std::string draggedBoard_;
+    sim::Transform dragBoardTransform_{};
+    std::string draggedPot_;
+    float potStartValue_ = 0.5f;
+    float potLastSentValue_ = 0.5f;
+    std::optional<sim::Pad> activePad_;
+    std::string heldButton_;
+    std::string heldKeyboardPart_;
+    unsigned heldKeyboardRow_ = 0;
+    unsigned heldKeyboardColumn_ = 0;
+    double heldKeyboardPressedAt_ = 0.0;
+    bool heldKeyboardReleasePending_ = false;
+    bool keyboardFocused_ = false;
+    std::string keyboardFocusPart_;
+    std::map<wyrm::core::Key, HostKeyState> hostKeysDown_;
     Gesture gesture_ = Gesture::None;
+    std::optional<FlipAnimation> flipAnimation_;
+    std::optional<CameraAnimation> cameraAnimation_;
 };
 
 } // namespace bitling::workbench

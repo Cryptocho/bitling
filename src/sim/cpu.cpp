@@ -1,6 +1,7 @@
 #include "cpu.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cfenv>
 #include <cmath>
@@ -17,15 +18,50 @@ constexpr std::uint32_t kFlashBase = 0x00000000u;
 constexpr std::uint32_t kRamBase = 0x20000000u;
 constexpr std::uint32_t kMmioBase = 0x40000000u;
 constexpr std::uint64_t kMmioEnd = 0x40010000ull;
+constexpr std::uint32_t kClintBase = 0x02000000u;
+constexpr std::uint32_t kPlicBase = 0x0c000000u;
+constexpr std::uint64_t kClintEnd = 0x02010000ull;
+constexpr std::uint64_t kPlicEnd = 0x10000000ull;
 constexpr std::uint16_t kMstatus = 0x300;
 constexpr std::uint16_t kMisa = 0x301;
+constexpr std::uint16_t kMedeleg = 0x302;
+constexpr std::uint16_t kMideleg = 0x303;
 constexpr std::uint16_t kMie = 0x304;
 constexpr std::uint16_t kMtvec = 0x305;
+constexpr std::uint16_t kMcounteren = 0x306;
+constexpr std::uint16_t kSstatus = 0x100;
+constexpr std::uint16_t kSie = 0x104;
+constexpr std::uint16_t kStvec = 0x105;
+constexpr std::uint16_t kScounteren = 0x106;
+constexpr std::uint16_t kSscratch = 0x140;
+constexpr std::uint16_t kSepc = 0x141;
+constexpr std::uint16_t kScause = 0x142;
+constexpr std::uint16_t kStval = 0x143;
+constexpr std::uint16_t kSip = 0x144;
+constexpr std::uint16_t kSatp = 0x180;
 constexpr std::uint16_t kMscratch = 0x340;
 constexpr std::uint16_t kMepc = 0x341;
 constexpr std::uint16_t kMcause = 0x342;
 constexpr std::uint16_t kMtval = 0x343;
 constexpr std::uint16_t kMip = 0x344;
+constexpr std::uint32_t kMstatusSie = 1u << 1;
+constexpr std::uint32_t kMstatusMie = 1u << 3;
+constexpr std::uint32_t kMstatusSpie = 1u << 5;
+constexpr std::uint32_t kMstatusMpie = 1u << 7;
+constexpr std::uint32_t kMstatusSpp = 1u << 8;
+constexpr std::uint32_t kMstatusMpp = 3u << 11;
+constexpr std::uint32_t kMstatusMprv = 1u << 17;
+constexpr std::uint32_t kMstatusSum = 1u << 18;
+constexpr std::uint32_t kMstatusMxr = 1u << 19;
+constexpr std::uint32_t kMstatusTvm = 1u << 20;
+constexpr std::uint32_t kMstatusTw = 1u << 21;
+constexpr std::uint32_t kMstatusTsr = 1u << 22;
+constexpr std::uint32_t kMipSsip = 1u << 1;
+constexpr std::uint32_t kMipMsip = 1u << 3;
+constexpr std::uint32_t kMipStip = 1u << 5;
+constexpr std::uint32_t kMipMtip = 1u << 7;
+constexpr std::uint32_t kMipSeip = 1u << 9;
+constexpr std::uint32_t kMipMeip = 1u << 11;
 constexpr std::uint16_t kFflags = 0x001;
 constexpr std::uint16_t kFrm = 0x002;
 constexpr std::uint16_t kFcsr = 0x003;
@@ -35,6 +71,8 @@ struct Trap {
     std::uint32_t cause;
     std::uint32_t value;
 };
+
+enum class Privilege : std::uint8_t { User = 0, Supervisor = 1, Machine = 3 };
 
 std::uint32_t signExtend(std::uint32_t value, unsigned bits) {
     const std::uint32_t sign = 1u << (bits - 1);
@@ -253,12 +291,27 @@ float integerToFloat(std::uint32_t value, bool isUnsigned, std::uint32_t mode,
 } // namespace
 
 struct Cpu::Impl {
-    explicit Impl(Chip selected) : chip(selected) {
-        if (selected != Chip::M0 && selected != Chip::DSP1) {
+    explicit Impl(Chip selected, std::size_t socRamBytes) : chip(selected) {
+        if (selected != Chip::M0 && selected != Chip::DSP1 && selected != Chip::SOC1) {
             throw std::invalid_argument("unknown Bitling CPU chip");
         }
-        flashSize = selected == Chip::M0 ? 64u * 1024u : 512u * 1024u;
-        ramSize = selected == Chip::M0 ? 32u * 1024u : 256u * 1024u;
+        if (selected == Chip::M0) {
+            if (socRamBytes != 0) throw std::invalid_argument("custom RAM is only supported on SOC1");
+            flashSize = 64u * 1024u;
+            ramSize = 32u * 1024u;
+        } else if (selected == Chip::DSP1) {
+            if (socRamBytes != 0) throw std::invalid_argument("custom RAM is only supported on SOC1");
+            flashSize = 512u * 1024u;
+            ramSize = 256u * 1024u;
+        } else {
+            constexpr std::size_t minSocRam = 4u * 1024u * 1024u;
+            constexpr std::size_t maxSocRam = 16u * 1024u * 1024u;
+            flashSize = 2u * 1024u * 1024u;
+            ramSize = socRamBytes == 0 ? 8u * 1024u * 1024u : socRamBytes;
+            if (ramSize < minSocRam || ramSize > maxSocRam) {
+                throw std::invalid_argument("SOC1 RAM must be 4..16 MiB");
+            }
+        }
         flashImage.assign(flashSize, 0);
         initialRam.assign(ramSize, 0);
         reset();
@@ -276,12 +329,27 @@ struct Cpu::Impl {
     std::uint64_t cycleCount = 0;
     std::uint64_t retired = 0;
     std::uint32_t mstatus = 0;
+    std::uint32_t medeleg = 0;
+    std::uint32_t mideleg = 0;
     std::uint32_t mie = 0;
+    std::uint32_t mcounteren = 0;
     std::uint32_t mtvec = 0;
     std::uint32_t mscratch = 0;
     std::uint32_t mepc = 0;
     std::uint32_t mcause = 0;
     std::uint32_t mtval = 0;
+    std::uint32_t scounteren = 0;
+    std::uint32_t stvec = 0;
+    std::uint32_t sscratch = 0;
+    std::uint32_t sepc = 0;
+    std::uint32_t scause = 0;
+    std::uint32_t stval = 0;
+    std::uint32_t satp = 0;
+    std::uint32_t softwareMip = 0;
+    Privilege privilege = Privilege::Machine;
+    bool waitingForInterrupt = false;
+    bool reservationValid = false;
+    std::uint32_t reservationAddress = 0;
     std::uint32_t fflags = 0;
     std::uint32_t frm = 0;
     std::optional<std::uint32_t> lastFault;
@@ -291,9 +359,17 @@ struct Cpu::Impl {
     bool loaded = false;
 
     bool isDsp() const { return chip == Chip::DSP1; }
+    bool isSoc() const { return chip == Chip::SOC1; }
+    bool hasM() const { return isDsp() || isSoc(); }
+    bool hasF() const { return isDsp(); }
+    bool hasA() const { return isSoc(); }
 
     std::uint32_t misa() const {
-        return 0x40000000u | (1u << ('I' - 'A')) | (isDsp() ? ((1u << ('M' - 'A')) | (1u << ('F' - 'A'))) : 0u);
+        std::uint32_t extensions = 1u << ('I' - 'A');
+        if (hasM()) extensions |= 1u << ('M' - 'A');
+        if (hasF()) extensions |= 1u << ('F' - 'A');
+        if (hasA()) extensions |= 1u << ('A' - 'A');
+        return 0x40000000u | extensions;
     }
 
     void reset() {
@@ -304,12 +380,27 @@ struct Cpu::Impl {
         cycleCount = 0;
         retired = 0;
         mstatus = 0;
+        medeleg = 0;
+        mideleg = 0;
         mie = 0;
+        mcounteren = 0;
         mtvec = 0;
         mscratch = 0;
         mepc = 0;
         mcause = 0;
         mtval = 0;
+        scounteren = 0;
+        stvec = 0;
+        sscratch = 0;
+        sepc = 0;
+        scause = 0;
+        stval = 0;
+        satp = 0;
+        softwareMip = 0;
+        privilege = Privilege::Machine;
+        waitingForInterrupt = false;
+        reservationValid = false;
+        reservationAddress = 0;
         fflags = 0;
         frm = 0;
         lastFault.reset();
@@ -329,13 +420,17 @@ struct Cpu::Impl {
     }
 
     bool inMmio(std::uint32_t address) const {
-        return address >= kMmioBase && static_cast<std::uint64_t>(address) < kMmioEnd;
+        return (address >= kMmioBase && static_cast<std::uint64_t>(address) < kMmioEnd)
+            || (isSoc() && address >= kClintBase
+                && static_cast<std::uint64_t>(address) < kClintEnd)
+            || (isSoc() && address >= kPlicBase
+                && static_cast<std::uint64_t>(address) < kPlicEnd);
     }
 
     std::uint32_t alignmentCause(bool store) const { return store ? 6u : 4u; }
 
-    std::uint32_t load(std::uint32_t address, unsigned width, bool instruction,
-                       Mmio& io) {
+    std::uint32_t loadPhysical(std::uint32_t address, unsigned width, bool instruction,
+                               Mmio& io) {
         if (width == 0 || (address & (width - 1u)) != 0) {
             trap(instruction ? 0u : alignmentCause(false), address);
         }
@@ -368,7 +463,7 @@ struct Cpu::Impl {
         return result;
     }
 
-    void store(std::uint32_t address, unsigned width, std::uint32_t value, Mmio& io) {
+    void storePhysical(std::uint32_t address, unsigned width, std::uint32_t value, Mmio& io) {
         if (width == 0 || (address & (width - 1u)) != 0) {
             trap(alignmentCause(true), address);
         }
@@ -387,25 +482,208 @@ struct Cpu::Impl {
         for (unsigned i = 0; i < width; ++i) {
             ram[offset + i] = static_cast<std::uint8_t>(value >> (i * 8u));
         }
+        reservationValid = false;
     }
 
-    std::uint32_t readCsr(std::uint16_t address) const {
+    std::uint32_t pageFaultCause(bool instruction, bool storeAccess) const {
+        return instruction ? 12u : (storeAccess ? 15u : 13u);
+    }
+
+    Privilege effectivePrivilege(bool instruction) const {
+        if (isSoc() && !instruction && privilege == Privilege::Machine
+            && (mstatus & kMstatusMprv) != 0u) {
+            const unsigned mpp = (mstatus & kMstatusMpp) >> 11;
+            return mpp == 1u ? Privilege::Supervisor
+                 : mpp == 3u ? Privilege::Machine : Privilege::User;
+        }
+        return privilege;
+    }
+
+    bool readPageTableWord(std::uint64_t address, std::uint32_t& value) const {
+        if ((address & 3u) != 0u || address > std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        const std::uint64_t end = address + 4u;
+        if (end <= flashSize) {
+            const std::size_t offset = static_cast<std::size_t>(address);
+            value = static_cast<std::uint32_t>(flashImage[offset])
+                  | (static_cast<std::uint32_t>(flashImage[offset + 1]) << 8)
+                  | (static_cast<std::uint32_t>(flashImage[offset + 2]) << 16)
+                  | (static_cast<std::uint32_t>(flashImage[offset + 3]) << 24);
+            return true;
+        }
+        const std::uint64_t ramEnd = static_cast<std::uint64_t>(kRamBase) + ramSize;
+        if (address >= kRamBase && end <= ramEnd) {
+            const std::size_t offset = static_cast<std::size_t>(address - kRamBase);
+            value = static_cast<std::uint32_t>(ram[offset])
+                  | (static_cast<std::uint32_t>(ram[offset + 1]) << 8)
+                  | (static_cast<std::uint32_t>(ram[offset + 2]) << 16)
+                  | (static_cast<std::uint32_t>(ram[offset + 3]) << 24);
+            return true;
+        }
+        return false;
+    }
+
+    bool writePageTableWord(std::uint64_t address, std::uint32_t value) {
+        const std::uint64_t end = address + 4u;
+        const std::uint64_t ramEnd = static_cast<std::uint64_t>(kRamBase) + ramSize;
+        if (address < kRamBase || end > ramEnd || (address & 3u) != 0u) return false;
+        const std::size_t offset = static_cast<std::size_t>(address - kRamBase);
+        for (unsigned i = 0; i < 4; ++i) {
+            ram[offset + i] = static_cast<std::uint8_t>(value >> (8u * i));
+        }
+        reservationValid = false;
+        return true;
+    }
+
+    std::uint32_t translate(std::uint32_t virtualAddress, bool instruction,
+                            bool storeAccess, bool atomicAccess) {
+        const Privilege accessPrivilege = effectivePrivilege(instruction);
+        if (!isSoc() || accessPrivilege == Privilege::Machine || (satp >> 31) == 0u) {
+            return virtualAddress;
+        }
+
+        const std::uint32_t faultCause = pageFaultCause(instruction, storeAccess);
+        const auto pageFault = [&]() -> void { trap(faultCause, virtualAddress); };
+        const std::uint32_t rootPpn = satp & 0x003fffffu;
+        std::uint64_t tableAddress = static_cast<std::uint64_t>(rootPpn) << 12;
+        for (int level = 1; level >= 0; --level) {
+            const unsigned shift = 12u + 10u * static_cast<unsigned>(level);
+            const std::uint32_t vpn = (virtualAddress >> shift) & 0x3ffu;
+            const std::uint64_t pteAddress = tableAddress
+                + static_cast<std::uint64_t>(vpn) * 4u;
+            std::uint32_t pte = 0;
+            if (!readPageTableWord(pteAddress, pte)) pageFault();
+            const bool valid = (pte & 1u) != 0u;
+            const bool readable = (pte & 2u) != 0u;
+            const bool writable = (pte & 4u) != 0u;
+            const bool executable = (pte & 8u) != 0u;
+            if (!valid || (!readable && writable)) pageFault();
+
+            if (readable || executable) {
+                const std::uint32_t ppn = (pte >> 10) & 0x003fffffu;
+                if (level == 1 && (ppn & 0x3ffu) != 0u) pageFault();
+                const bool userPage = (pte & 0x10u) != 0u;
+                if (accessPrivilege == Privilege::User && !userPage) pageFault();
+                if (accessPrivilege == Privilege::Supervisor && userPage
+                    && (instruction || (mstatus & kMstatusSum) == 0u)) {
+                    pageFault();
+                }
+                if (instruction && !executable) pageFault();
+                if (storeAccess && !writable) pageFault();
+                if (!instruction && !storeAccess
+                    && !readable && ((mstatus & kMstatusMxr) == 0u || !executable)) {
+                    pageFault();
+                }
+                if (atomicAccess && (!readable || !writable)) pageFault();
+                const std::uint32_t accessedDirty = pte | 0x40u
+                    | (storeAccess ? 0x80u : 0u);
+                if (accessedDirty != pte) {
+                    if (!writePageTableWord(pteAddress, accessedDirty)) pageFault();
+                }
+
+                std::uint64_t physicalAddress = 0;
+                if (level == 1) {
+                    physicalAddress = (static_cast<std::uint64_t>(ppn & ~0x3ffu) << 12)
+                                    | (virtualAddress & 0x003fffffu);
+                } else {
+                    physicalAddress = (static_cast<std::uint64_t>(ppn) << 12)
+                                    | (virtualAddress & 0xfffu);
+                }
+                if (physicalAddress > std::numeric_limits<std::uint32_t>::max()) {
+                    pageFault();
+                }
+                return static_cast<std::uint32_t>(physicalAddress);
+            }
+            if (level == 0) pageFault();
+            if ((pte & (0x10u | 0x40u | 0x80u)) != 0u) pageFault();
+            tableAddress = static_cast<std::uint64_t>((pte >> 10) & 0x003fffffu) << 12;
+        }
+        pageFault();
+        return 0u;
+    }
+
+    std::uint32_t load(std::uint32_t address, unsigned width, bool instruction,
+                       Mmio& io) {
+        if (width == 0 || (address & (width - 1u)) != 0u) {
+            trap(instruction ? 0u : 4u, address);
+        }
+        if (!isSoc()) return loadPhysical(address, width, instruction, io);
+        const std::uint32_t physicalAddress = translate(address, instruction, false, false);
+        try {
+            return loadPhysical(physicalAddress, width, instruction, io);
+        } catch (const Trap& exception) {
+            if (exception.cause == (instruction ? 1u : 5u)) {
+                trap(exception.cause, address);
+            }
+            throw;
+        }
+    }
+
+    void store(std::uint32_t address, unsigned width, std::uint32_t value, Mmio& io) {
+        if (width == 0 || (address & (width - 1u)) != 0u) {
+            trap(6, address);
+        }
+        reservationValid = false;
+        if (!isSoc()) {
+            storePhysical(address, width, value, io);
+            return;
+        }
+        const std::uint32_t physicalAddress = translate(address, false, true, false);
+        try {
+            storePhysical(physicalAddress, width, value, io);
+        } catch (const Trap& exception) {
+            if (exception.cause == 7u) trap(exception.cause, address);
+            throw;
+        }
+    }
+
+    std::uint32_t pendingBits(const Mmio* io) const {
+        if (!isSoc()) return 0;
+        constexpr std::uint32_t supported = kMipSsip | kMipMsip | kMipStip
+                                           | kMipMtip | kMipSeip | kMipMeip;
+        const std::uint32_t deviceBits = io == nullptr ? 0u : io->pendingInterrupts();
+        return (softwareMip | deviceBits) & supported;
+    }
+
+    std::uint32_t sstatus() const {
+        constexpr std::uint32_t mask = kMstatusSie | kMstatusSpie | kMstatusSpp
+                                     | kMstatusSum | kMstatusMxr;
+        return mstatus & mask;
+    }
+
+    std::uint32_t readCsr(std::uint16_t address, const Mmio* io = nullptr) const {
         switch (address) {
         case kMstatus: return mstatus;
+        case kSstatus: return isSoc() ? sstatus() : 0;
         case kMisa: return misa();
+        case kMedeleg: return medeleg;
+        case kMideleg: return mideleg;
         case kMie: return mie;
+        case kSie: return isSoc() ? mie & mideleg : 0;
         case kMtvec: return mtvec;
+        case kStvec: return stvec;
+        case kMcounteren: return isSoc() ? mcounteren : 0;
+        case kScounteren: return isSoc() ? scounteren : 0;
         case kMscratch: return mscratch;
+        case kSscratch: return isSoc() ? sscratch : 0;
         case kMepc: return mepc;
+        case kSepc: return isSoc() ? sepc : 0;
         case kMcause: return mcause;
+        case kScause: return isSoc() ? scause : 0;
         case kMtval: return mtval;
-        case kMip: return 0;
+        case kStval: return isSoc() ? stval : 0;
+        case kMip: return pendingBits(io);
+        case kSip: return isSoc() ? pendingBits(io) & mideleg : 0;
+        case kSatp: return isSoc() ? satp : 0;
         case kFflags: return fflags;
         case kFrm: return frm;
         case kFcsr: return (frm << 5) | fflags;
         case 0xb00: case 0xc00: return static_cast<std::uint32_t>(cycleCount);
-        case 0xb80: case 0xc80: return static_cast<std::uint32_t>(cycleCount >> 32);
+        case 0xc01: return io == nullptr ? 0u : static_cast<std::uint32_t>(io->time());
         case 0xb02: case 0xc02: return static_cast<std::uint32_t>(retired);
+        case 0xb80: case 0xc80: return static_cast<std::uint32_t>(cycleCount >> 32);
+        case 0xc81: return io == nullptr ? 0u : static_cast<std::uint32_t>(io->time() >> 32);
         case 0xb82: case 0xc82: return static_cast<std::uint32_t>(retired >> 32);
         default: return 0;
         }
@@ -415,36 +693,114 @@ struct Cpu::Impl {
         switch (address) {
         case kMstatus: case kMisa: case kMie: case kMtvec: case kMscratch:
         case kMepc: case kMcause: case kMtval: case kMip:
-        case 0xb00: case 0xb80: case 0xb02: case 0xb82:
-        case 0xc00: case 0xc80: case 0xc02: case 0xc82:
+        case 0xb00: case 0xb02: case 0xb80: case 0xb82:
+        case 0xc00: case 0xc01: case 0xc02: case 0xc80: case 0xc81: case 0xc82:
             return true;
         case kFflags: case kFrm: case kFcsr:
-            return isDsp();
+            return hasF();
+        case kSstatus: case kSie: case kStvec: case kScounteren:
+        case kSscratch: case kSepc: case kScause: case kStval: case kSip: case kSatp:
+        case kMedeleg: case kMideleg: case kMcounteren:
+            return isSoc();
         default:
             return false;
         }
     }
 
     bool csrReadOnly(std::uint16_t address) const {
-        return address == kMisa || address == kMip
-            || address == 0xc00 || address == 0xc80 || address == 0xc02 || address == 0xc82;
+        return address == kMisa || (address == kMip && !isSoc())
+            || address == 0xc00 || address == 0xc01
+            || address == 0xc02 || address == 0xc80 || address == 0xc81
+            || address == 0xc82;
+    }
+
+    bool csrAccessAllowed(std::uint16_t address) const {
+        const unsigned requiredPrivilege = (address >> 8) & 3u;
+        if (requiredPrivilege == 2u
+            || static_cast<unsigned>(privilege) < requiredPrivilege) {
+            return false;
+        }
+        if (isSoc() && address == kSatp && privilege == Privilege::Supervisor
+            && (mstatus & kMstatusTvm) != 0u) {
+            return false; // TVM
+        }
+        if (isSoc() && privilege != Privilege::Machine
+            && (address == 0xc00 || address == 0xc01 || address == 0xc02
+                        || address == 0xc80 || address == 0xc81 || address == 0xc82)) {
+            unsigned counterBit = 0;
+            switch (address & 0xfffu) {
+            case 0xc00: case 0xc80: counterBit = 0; break;
+            case 0xc01: case 0xc81: counterBit = 1; break;
+            default: counterBit = 2; break;
+            }
+            const std::uint32_t bit = 1u << counterBit;
+            if ((mcounteren & bit) == 0u
+                || (privilege == Privilege::User && (scounteren & bit) == 0u)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void writeCsr(std::uint16_t address, std::uint32_t value) {
         switch (address) {
         case kMstatus: {
-            constexpr std::uint32_t writable = (1u << 3) | (1u << 7) | (3u << 11);
+            std::uint32_t writable = kMstatusMie | kMstatusMpie | kMstatusMpp;
+            if (isSoc()) {
+                writable |= kMstatusSie | kMstatusSpie | kMstatusSpp
+                          | kMstatusMprv | kMstatusSum | kMstatusMxr
+                          | kMstatusTvm | kMstatusTw | kMstatusTsr;
+            }
             mstatus = (mstatus & ~writable) | (value & writable);
-            const std::uint32_t mpp = (mstatus >> 11) & 3u;
-            if (mpp != 0 && mpp != 3) mstatus &= ~(3u << 11);
+            const std::uint32_t mpp = (mstatus & kMstatusMpp) >> 11;
+            if (mpp == 2u || (!isSoc() && mpp == 1u)) mstatus &= ~kMstatusMpp;
             break;
         }
+        case kSstatus: {
+            constexpr std::uint32_t writable = kMstatusSie | kMstatusSpie | kMstatusSpp
+                                              | kMstatusSum | kMstatusMxr;
+            mstatus = (mstatus & ~writable) | (value & writable);
+            break;
+        }
+        case kMedeleg:
+            if (isSoc()) medeleg = value & ~(1u << 11);
+            break;
+        case kMideleg:
+            if (isSoc()) mideleg = value & (kMipSsip | kMipStip | kMipSeip);
+            break;
         case kMie: mie = value; break;
-        case kMtvec: mtvec = value & ~std::uint32_t{3}; break;
+        case kSie:
+            mie = (mie & ~mideleg) | (value & mideleg);
+            break;
+        case kMtvec:
+            mtvec = (value & ~std::uint32_t{3}) | ((value & 3u) == 1u ? 1u : 0u);
+            break;
+        case kStvec:
+            stvec = (value & ~std::uint32_t{3}) | ((value & 3u) == 1u ? 1u : 0u);
+            break;
+        case kMcounteren: mcounteren = value & 7u; break;
+        case kScounteren: scounteren = value & 7u; break;
         case kMscratch: mscratch = value; break;
+        case kSscratch: sscratch = value; break;
         case kMepc: mepc = value & ~std::uint32_t{3}; break;
+        case kSepc: sepc = value & ~std::uint32_t{3}; break;
         case kMcause: mcause = value; break;
+        case kScause: scause = value; break;
         case kMtval: mtval = value; break;
+        case kStval: stval = value; break;
+        case kMip: {
+            const std::uint32_t writable = isSoc() ? (kMipSsip | kMipStip) : 0u;
+            softwareMip = (softwareMip & ~writable) | (value & writable);
+            break;
+        }
+        case kSip: {
+            const std::uint32_t writable = mideleg & kMipSsip;
+            softwareMip = (softwareMip & ~writable) | (value & writable);
+            break;
+        }
+        case kSatp:
+            if (isSoc()) satp = value;
+            break;
         case 0xb00: cycleCount = (cycleCount & 0xffffffff00000000ull) | value; break;
         case 0xb80: cycleCount = (cycleCount & 0xffffffffull) | (static_cast<std::uint64_t>(value) << 32); break;
         case 0xb02: retired = (retired & 0xffffffff00000000ull) | value; break;
@@ -460,13 +816,36 @@ struct Cpu::Impl {
     }
 
     void enterTrap(const Trap& exception, std::uint32_t faultPc) {
+        lastFault = exception.cause;
+        const bool interrupt = (exception.cause & 0x80000000u) != 0u;
+        const std::uint32_t code = exception.cause & 0x7fffffffu;
+        const bool delegated = isSoc() && privilege != Privilege::Machine
+            && code < 32u
+            && ((interrupt ? mideleg : medeleg) & (1u << code)) != 0u;
+        if (delegated) {
+            sepc = faultPc & ~std::uint32_t{3};
+            scause = exception.cause;
+            stval = exception.value;
+            const bool sieBit = (mstatus & kMstatusSie) != 0u;
+            mstatus = (mstatus & ~(kMstatusSie | kMstatusSpie | kMstatusSpp))
+                    | (sieBit ? kMstatusSpie : 0u)
+                    | (privilege == Privilege::Supervisor ? kMstatusSpp : 0u);
+            privilege = Privilege::Supervisor;
+            const std::uint32_t base = stvec & ~std::uint32_t{3};
+            pc = ((interrupt && (stvec & 3u) == 1u) ? base + code * 4u : base);
+            return;
+        }
+
         mepc = faultPc & ~std::uint32_t{3};
         mcause = exception.cause;
         mtval = exception.value;
-        lastFault = exception.cause;
-        const std::uint32_t mieBit = (mstatus >> 3) & 1u;
-        mstatus = (mstatus & ~(1u << 3)) | (mieBit << 7) | (3u << 11);
-        pc = mtvec & ~std::uint32_t{3};
+        const bool mieBit = (mstatus & kMstatusMie) != 0u;
+        mstatus = (mstatus & ~(kMstatusMie | kMstatusMpie | kMstatusMpp))
+                | (mieBit ? kMstatusMpie : 0u)
+                | (static_cast<std::uint32_t>(privilege) << 11);
+        privilege = Privilege::Machine;
+        const std::uint32_t base = mtvec & ~std::uint32_t{3};
+        pc = ((interrupt && (mtvec & 3u) == 1u) ? base + code * 4u : base);
     }
 
     void addFpFlags(std::uint32_t flags) {
@@ -710,6 +1089,73 @@ struct Cpu::Impl {
 
     }
 
+    bool physicalRamWord(std::uint32_t address) const {
+        const std::uint64_t end = static_cast<std::uint64_t>(address) + 4u;
+        return (address & 3u) == 0u && address >= kRamBase
+            && end <= static_cast<std::uint64_t>(kRamBase) + ramSize;
+    }
+
+    void executeAtomic(std::uint32_t inst, Mmio& io) {
+        if (!hasA()) trap(2, inst);
+        const unsigned rd = (inst >> 7) & 31u;
+        const unsigned funct3 = (inst >> 12) & 7u;
+        const unsigned rs1 = (inst >> 15) & 31u;
+        const unsigned rs2 = (inst >> 20) & 31u;
+        const unsigned operation = inst >> 27;
+        if (funct3 != 2u) trap(2, inst);
+        switch (operation) {
+        case 0x00: case 0x01: case 0x02: case 0x03: case 0x04:
+        case 0x08: case 0x0c: case 0x10: case 0x14: case 0x18: case 0x1c:
+            break;
+        default:
+            trap(2, inst);
+        }
+
+        const std::uint32_t virtualAddress = x[rs1];
+        const bool loadReserved = operation == 0x02u;
+        const bool storeConditional = operation == 0x03u;
+        if ((virtualAddress & 3u) != 0u) {
+            trap(loadReserved ? 4u : 6u, virtualAddress);
+        }
+        if (loadReserved && rs2 != 0u) trap(2, inst);
+        const std::uint32_t physicalAddress = translate(
+            virtualAddress, false, !loadReserved, !loadReserved && !storeConditional);
+        if (!physicalRamWord(physicalAddress)) {
+            trap(loadReserved ? 5u : 7u, virtualAddress);
+        }
+
+        if (loadReserved) {
+            x[rd] = loadPhysical(physicalAddress, 4, false, io);
+            reservationAddress = physicalAddress;
+            reservationValid = true;
+            return;
+        }
+        if (storeConditional) {
+            const bool success = reservationValid && reservationAddress == physicalAddress;
+            reservationValid = false;
+            if (success) storePhysical(physicalAddress, 4, x[rs2], io);
+            x[rd] = success ? 0u : 1u;
+            return;
+        }
+
+        const std::uint32_t oldValue = loadPhysical(physicalAddress, 4, false, io);
+        std::uint32_t newValue = 0;
+        switch (operation) {
+        case 0x00: newValue = oldValue + x[rs2]; break;
+        case 0x01: newValue = x[rs2]; break;
+        case 0x04: newValue = oldValue ^ x[rs2]; break;
+        case 0x08: newValue = oldValue | x[rs2]; break;
+        case 0x0c: newValue = oldValue & x[rs2]; break;
+        case 0x10: newValue = signedLess(oldValue, x[rs2]) ? oldValue : x[rs2]; break;
+        case 0x14: newValue = signedLess(oldValue, x[rs2]) ? x[rs2] : oldValue; break;
+        case 0x18: newValue = std::min(oldValue, x[rs2]); break;
+        case 0x1c: newValue = std::max(oldValue, x[rs2]); break;
+        default: trap(2, inst);
+        }
+        storePhysical(physicalAddress, 4, newValue, io);
+        x[rd] = oldValue;
+    }
+
     void execute(std::uint32_t inst, std::uint32_t instructionPc, Mmio& io) {
         const unsigned opcode = inst & 0x7fu;
         const unsigned rd = (inst >> 7) & 31u;
@@ -814,7 +1260,7 @@ struct Cpu::Impl {
         }
         case 0x33: { // OP / M
             if (funct7 == 1u) {
-                if (!isDsp()) trap(2, inst);
+                if (!hasM()) trap(2, inst);
                 const std::int32_t a = std::bit_cast<std::int32_t>(x[rs1]);
                 const std::int32_t b = std::bit_cast<std::int32_t>(x[rs2]);
                 switch (funct3) {
@@ -864,27 +1310,74 @@ struct Cpu::Impl {
         case 0x0f: // FENCE / FENCE.I: no data cache in the virtual CPU.
             if (funct3 > 1u) trap(2, inst);
             break;
+        case 0x2f:
+            executeAtomic(inst, io);
+            break;
         case 0x07: case 0x27: case 0x43: case 0x47: case 0x4b: case 0x4f: case 0x53:
             executeFloat(inst, io);
             break;
         case 0x73: { // SYSTEM / CSR
             if (funct3 == 0u) {
-                if (inst == 0x00000073u) trap(11, 0); // ECALL from M mode
+                if (inst == 0x00000073u) {
+                    const std::uint32_t cause = !isSoc() || privilege == Privilege::Machine ? 11u
+                                              : privilege == Privilege::Supervisor ? 9u : 8u;
+                    trap(cause, 0);
+                }
                 if (inst == 0x00100073u) trap(3, instructionPc);
-                if (inst == 0x10500073u) break; // WFI is a no-op in a cycle-budgeted simulator.
-                if (inst == 0x30200073u) { // MRET
-                    pc = mepc;
-                    const std::uint32_t mpie = (mstatus >> 7) & 1u;
-                    mstatus = (mstatus & ~((1u << 3) | (1u << 7) | (3u << 11)))
-                            | (mpie << 3) | (1u << 7);
+                if (inst == 0x10500073u) { // WFI yields the remainder of this run budget.
+                    if (isSoc()) {
+                        if (privilege != Privilege::Machine && (mstatus & kMstatusTw) != 0u) {
+                            trap(2, inst);
+                        }
+                        waitingForInterrupt = true;
+                    }
                     break;
+                }
+                if (inst == 0x30200073u) { // MRET
+                    if (isSoc() && privilege != Privilege::Machine) trap(2, inst);
+                    pc = mepc;
+                    const bool mpie = (mstatus & kMstatusMpie) != 0u;
+                    const unsigned mpp = (mstatus & kMstatusMpp) >> 11;
+                    mstatus = (mstatus & ~(kMstatusMie | kMstatusMpie | kMstatusMpp))
+                            | (mpie ? kMstatusMie : 0u) | kMstatusMpie;
+                    if (isSoc()) {
+                        privilege = mpp == 3u ? Privilege::Machine
+                                   : mpp == 1u ? Privilege::Supervisor : Privilege::User;
+                        if (privilege != Privilege::Machine) mstatus &= ~kMstatusMprv;
+                    }
+                    break;
+                }
+                if (inst == 0x10200073u) { // SRET
+                    if (!isSoc() || privilege == Privilege::User
+                        || (privilege == Privilege::Supervisor && (mstatus & kMstatusTsr) != 0u)) {
+                        trap(2, inst);
+                    }
+                    pc = sepc;
+                    const Privilege previousPrivilege = privilege;
+                    const bool spie = (mstatus & kMstatusSpie) != 0u;
+                    const bool spp = (mstatus & kMstatusSpp) != 0u;
+                    mstatus = (mstatus & ~(kMstatusSie | kMstatusSpie | kMstatusSpp))
+                            | (spie ? kMstatusSie : 0u) | kMstatusSpie;
+                    privilege = spp ? Privilege::Supervisor : Privilege::User;
+                    if (previousPrivilege == Privilege::Machine
+                        && privilege != Privilege::Machine) {
+                        mstatus &= ~kMstatusMprv;
+                    }
+                    break;
+                }
+                if ((inst & 0xfe007fffu) == 0x12000073u) { // SFENCE.VMA
+                    if (!isSoc() || privilege == Privilege::User
+                        || (privilege == Privilege::Supervisor && (mstatus & kMstatusTvm) != 0u)) {
+                        trap(2, inst);
+                    }
+                    break; // no translation cache to invalidate
                 }
                 trap(2, inst);
             }
             if (funct3 == 4u) trap(2, inst);
             const std::uint16_t address = static_cast<std::uint16_t>(inst >> 20);
-            if (!csrExists(address)) trap(2, inst);
-            const std::uint32_t oldValue = readCsr(address);
+            if (!csrExists(address) || !csrAccessAllowed(address)) trap(2, inst);
+            const std::uint32_t oldValue = readCsr(address, &io);
             const bool immediate = (funct3 & 4u) != 0;
             const std::uint32_t source = immediate ? rs1 : x[rs1];
             bool writes = true;
@@ -910,7 +1403,14 @@ struct Cpu::Impl {
         const std::uint32_t instructionPc = pc;
         try {
             if ((instructionPc & 3u) != 0u) trap(0, instructionPc);
-            const std::uint32_t inst = load(instructionPc, 4, true, io);
+            const std::uint32_t inst = !isSoc()
+                    && static_cast<std::uint64_t>(instructionPc) + 4u <= flashSize
+                ? readLe32(flashImage, instructionPc)
+                : load(instructionPc, 4, true, io);
+            if (inst == 0u) {
+                enterTrap(Trap{2u, 0u}, instructionPc);
+                return;
+            }
             pc = instructionPc + 4u;
             execute(inst, instructionPc, io);
             x[0] = 0;
@@ -927,8 +1427,34 @@ struct Cpu::Impl {
         return std::nullopt;
     }
 
+    bool wfiCanWake(const Mmio& io) const {
+        return (pendingBits(&io) & mie) != 0u;
+    }
+
+    std::optional<std::uint32_t> takeableInterrupt(const Mmio& io) const {
+        const std::uint32_t active = pendingBits(&io) & mie;
+        constexpr std::array<unsigned, 6> priority{11, 3, 7, 9, 1, 5};
+        for (const unsigned cause : priority) {
+            const std::uint32_t bit = 1u << cause;
+            if ((active & bit) == 0u) continue;
+            const bool delegated = (mideleg & bit) != 0u;
+            if (delegated) {
+                if (privilege == Privilege::Machine) continue;
+                if (privilege == Privilege::Supervisor && (mstatus & kMstatusSie) == 0u) {
+                    continue;
+                }
+            } else if (privilege == Privilege::Machine
+                       && (mstatus & kMstatusMie) == 0u) {
+                continue;
+            }
+            return cause;
+        }
+        return std::nullopt;
+    }
+
     void run(std::uint32_t budget, Mmio& io) {
-        if (debugBreakpoints.empty()) {
+        const bool debugEnabled = !debugBreakpoints.empty();
+        if (!isSoc() && !debugEnabled) {
             for (std::uint32_t i = 0; i < budget; ++i) {
                 ++cycleCount;
                 step(io);
@@ -936,28 +1462,45 @@ struct Cpu::Impl {
             return;
         }
 
-        for (std::uint32_t i = 0; i < budget; ++i) {
-            bool bypass = false;
-            if (skipBreakpointPc) {
-                bypass = *skipBreakpointPc == pc;
-                skipBreakpointPc.reset();
-                hitBreakpoint.reset();
+        std::uint32_t consumed = 0;
+        while (consumed < budget) {
+            if (debugEnabled) {
+                bool bypass = false;
+                if (skipBreakpointPc) {
+                    bypass = *skipBreakpointPc == pc;
+                    skipBreakpointPc.reset();
+                    hitBreakpoint.reset();
+                }
+                if (!bypass) {
+                    if (const auto breakpoint = breakpointAt(pc)) {
+                        hitBreakpoint = breakpoint;
+                        skipBreakpointPc = pc;
+                        return;
+                    }
+                }
             }
-            if (!bypass) {
-                if (const auto breakpoint = breakpointAt(pc)) {
-                    hitBreakpoint = breakpoint;
-                    skipBreakpointPc = pc;
-                    return;
+
+            if (isSoc()) {
+                if (waitingForInterrupt) {
+                    if (!wfiCanWake(io)) return;
+                    waitingForInterrupt = false;
+                }
+                if (const auto cause = takeableInterrupt(io)) {
+                    enterTrap(Trap{0x80000000u | *cause, 0}, pc);
+                    continue;
                 }
             }
 
             ++cycleCount;
             step(io);
+            ++consumed;
 
-            if (const auto breakpoint = breakpointAt(pc)) {
-                hitBreakpoint = breakpoint;
-                skipBreakpointPc = pc;
-                return;
+            if (debugEnabled) {
+                if (const auto breakpoint = breakpointAt(pc)) {
+                    hitBreakpoint = breakpoint;
+                    skipBreakpointPc = pc;
+                    return;
+                }
             }
         }
     }
@@ -965,6 +1508,7 @@ struct Cpu::Impl {
     void debugStep(Mmio& io) {
         hitBreakpoint.reset();
         skipBreakpointPc.reset();
+        waitingForInterrupt = false;
         ++cycleCount;
         step(io);
         if (!debugBreakpoints.empty()) {
@@ -1044,24 +1588,51 @@ struct Cpu::Impl {
                 }
                 throw std::invalid_argument("ELF load segment is outside flash and SRAM");
             };
+            const auto physicalRangeValid = [this](std::uint32_t address,
+                                                   std::uint32_t size) {
+                const std::uint64_t end = static_cast<std::uint64_t>(address) + size;
+                return (address < flashSize && end <= flashSize)
+                    || (address >= kRamBase
+                        && end <= static_cast<std::uint64_t>(kRamBase) + ramSize);
+            };
 
             // p_paddr is the load address (LMA); p_vaddr is where the segment
             // is used at runtime. Keep load bytes in their physical image and
             // separately initialize the runtime image when the addresses differ.
-            const std::uint32_t loadAddress = physicalAddress == 0u
-                ? virtualAddress : physicalAddress;
-            const auto [runtimeMemory, runtimeOffset] = mapRange(virtualAddress, memorySize);
-            if (fileSize != 0) {
-                const auto [loadMemory, loadOffset] = mapRange(loadAddress, fileSize);
-                std::copy_n(image.begin() + fileOffset, fileSize,
-                            loadMemory->begin() + static_cast<std::ptrdiff_t>(loadOffset));
-                if (loadAddress != virtualAddress) {
-                    std::copy_n(image.begin() + fileOffset, fileSize,
-                                runtimeMemory->begin() + static_cast<std::ptrdiff_t>(runtimeOffset));
-                }
+            const bool runtimeMapped = physicalRangeValid(virtualAddress, memorySize);
+            if (!runtimeMapped && !isSoc()) {
+                throw std::invalid_argument("ELF virtual segment is outside flash and SRAM");
             }
-            std::fill(runtimeMemory->begin() + static_cast<std::ptrdiff_t>(runtimeOffset + fileSize),
-                      runtimeMemory->begin() + static_cast<std::ptrdiff_t>(runtimeOffset + memorySize), 0);
+            const std::uint32_t loadAddress = physicalAddress == 0u && runtimeMapped
+                ? virtualAddress : physicalAddress;
+            if (!physicalRangeValid(loadAddress, runtimeMapped ? fileSize : memorySize)) {
+                throw std::invalid_argument("ELF physical load segment is outside flash and SRAM");
+            }
+
+            if (runtimeMapped) {
+                const auto [runtimeMemory, runtimeOffset] = mapRange(virtualAddress, memorySize);
+                if (fileSize != 0) {
+                    const auto [loadMemory, loadOffset] = mapRange(loadAddress, fileSize);
+                    std::copy_n(image.begin() + fileOffset, fileSize,
+                                loadMemory->begin() + static_cast<std::ptrdiff_t>(loadOffset));
+                    if (loadAddress != virtualAddress) {
+                        std::copy_n(image.begin() + fileOffset, fileSize,
+                                    runtimeMemory->begin() + static_cast<std::ptrdiff_t>(runtimeOffset));
+                    }
+                }
+                std::fill(runtimeMemory->begin() + static_cast<std::ptrdiff_t>(runtimeOffset + fileSize),
+                          runtimeMemory->begin() + static_cast<std::ptrdiff_t>(runtimeOffset + memorySize), 0);
+            } else {
+                // Sv32 kernels can have virtual segments outside the board's
+                // physical map. In that case p_paddr is the only load target.
+                const auto [loadMemory, loadOffset] = mapRange(loadAddress, memorySize);
+                if (fileSize != 0) {
+                    std::copy_n(image.begin() + fileOffset, fileSize,
+                                loadMemory->begin() + static_cast<std::ptrdiff_t>(loadOffset));
+                }
+                std::fill(loadMemory->begin() + static_cast<std::ptrdiff_t>(loadOffset + fileSize),
+                          loadMemory->begin() + static_cast<std::ptrdiff_t>(loadOffset + memorySize), 0);
+            }
             hasLoad = true;
             if ((flags & 1u) != 0u && entry >= virtualAddress
                 && static_cast<std::uint64_t>(entry) < static_cast<std::uint64_t>(virtualAddress) + fileSize) {
@@ -1075,7 +1646,9 @@ struct Cpu::Impl {
     }
 };
 
-Cpu::Cpu(Chip chip) : impl_(std::make_unique<Impl>(chip)) {}
+Cpu::Cpu(Chip chip) : impl_(std::make_unique<Impl>(chip, 0)) {}
+Cpu::Cpu(Chip chip, std::size_t socRamBytes)
+    : impl_(std::make_unique<Impl>(chip, socRamBytes)) {}
 Cpu::~Cpu() = default;
 Cpu::Cpu(Cpu&&) noexcept = default;
 Cpu& Cpu::operator=(Cpu&&) noexcept = default;
@@ -1209,6 +1782,7 @@ bool Cpu::writeDebugMemory(std::uint32_t address,
     }
     std::copy(bytes.begin(), bytes.end(),
               impl_->ram.begin() + static_cast<std::ptrdiff_t>(address - kRamBase));
+    impl_->reservationValid = false;
     return true;
 }
 

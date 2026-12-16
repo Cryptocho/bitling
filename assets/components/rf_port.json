@@ -1,0 +1,19 @@
+{
+  "id": "rf_port",
+  "mesh": "rf_port.glb",
+  "pins": [
+    "pin_0"
+  ],
+  "anchors": {
+    "pin_0": [
+      0,
+      0,
+      0
+    ],
+    "antenna_tip": [
+      0.058105,
+      0.35855,
+      0
+    ]
+  }
+}

@@ -9,6 +9,8 @@ import bpy
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kit import KIT
+from devices import DEVICES
+from systems import SYSTEMS
 
 
 def export(name, build, output):
@@ -35,5 +37,5 @@ if __name__ == '__main__':
     if bpy.app.version[:2] != (4, 5):
         raise RuntimeError('The kit requires Blender 4.5 LTS')
     destination = Path(sys.argv[sys.argv.index('--') + 1])
-    for component_id, generator in KIT.items():
+    for component_id, generator in (KIT | DEVICES | SYSTEMS).items():
         export(component_id, generator, destination)

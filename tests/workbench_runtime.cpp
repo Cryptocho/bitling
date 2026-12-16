@@ -1,79 +1,178 @@
-#include "workbench/circuit.hpp"
+#include "workbench/session.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
+using namespace bitling;
 using namespace bitling::workbench;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-bool different(const bitling::OledSnapshot& a, const bitling::OledSnapshot& b) {
-    return !std::equal(a.framebuffer.begin(), a.framebuffer.end(), b.framebuffer.begin());
+Session makeSession(char** argv) {
+    EmbeddedConfig config;
+    config.firmwareByBoard = {
+        {"m0", argv[1]}, {"dsp1", argv[2]}, {"synth", argv[3]}, {"pet", argv[4]}};
+    return Session::embedded(std::move(config));
+}
+
+std::optional<sim::Pad> padForPin(const sim::Layout& layout, std::string_view board,
+                                  Pin pin) {
+    const auto found = std::ranges::find_if(layout.padBindings, [board, pin](const auto& binding) {
+        return binding.pin.device == board && binding.pin.pin == pin;
+    });
+    return found == layout.padBindings.end() ? std::nullopt
+                                              : std::optional<sim::Pad>(found->pad);
+}
+
+const BoardSnapshot* boardSnapshot(const daemon::Frame& frame, std::string_view id) {
+    const auto found = std::ranges::find(frame.boards, id, &BoardSnapshot::id);
+    return found == frame.boards.end() ? nullptr : &*found;
+}
+
+const daemon::PartFrame* partFrame(const daemon::Frame& frame, std::string_view id) {
+    const auto found = std::ranges::find(frame.parts, id, &daemon::PartFrame::id);
+    return found == frame.parts.end() ? nullptr : &*found;
+}
+
+void advance(Session& session, std::uint32_t quanta) {
+    session.advance(quanta, {.elapsedSeconds = quanta / 1500U,
+                             .unixEpochSeconds = 1'700'000'000U});
+}
+
+void testFourRealFirmwareAndHold(char** argv) {
+    Session session = makeSession(argv);
+    require(session.isEmbedded() && session.connected(), "default session is embedded and connected");
+    advance(session, 75);
+    daemon::Frame frame = session.poll();
+    require(frame.layout && frame.layout->boards.size() == 4,
+            "M2 default session installs exactly four boards");
+    for (std::string_view id : {"m0", "dsp1", "synth", "pet"}) {
+        require(boardSnapshot(frame, id) != nullptr,
+                "a real M2 guest board is missing from the frame");
+    }
+    require(partFrame(frame, "led-m0") && partFrame(frame, "oled-dsp1") &&
+                partFrame(frame, "speaker-synth") && partFrame(frame, "piezo-pet"),
+            "all four guest firmware devices are represented by live Frame parts");
+    require(!frame.audioSources.empty(), "synth and pet publish stable audio source IDs");
+
+    const auto m0Gpio1 = padForPin(*frame.layout, "m0", Pin::Gpio1);
+    const auto scopeGpio1 = padForPin(*frame.layout, "dsp1", Pin::Gpio1);
+    require(m0Gpio1 && scopeGpio1, "both physical HOLD pins are bound to pads");
+    const auto releasedM0 = session.poll(m0Gpio1);
+    require(releasedM0.probe && releasedM0.probe->pin &&
+                releasedM0.probe->pin->voltage > 3.0F,
+            "M0 GPIO1 pull-up reads high while HOLD is released");
+    require(session.apply(daemon::SetButton{"button-m0", true}).applied,
+            "M0 physical button command was accepted");
+    advance(session, 75);
+    frame = session.poll(m0Gpio1);
+    require(frame.probe && frame.probe->pin && frame.probe->pin->voltage < 0.2F,
+            "M0 HOLD button grounds GPIO1 through the real board net");
+    require(session.apply(daemon::SetButton{"button-m0", false}).applied,
+            "M0 physical button release was accepted");
+
+    advance(session, 75);
+    frame = session.poll(scopeGpio1);
+    const auto* scopeRunLed = partFrame(frame, "led-dsp1");
+    const auto* scopeButton = partFrame(frame, "button-dsp1");
+    const auto* scopeOled = partFrame(frame, "oled-dsp1");
+    const auto* scopeBoard = boardSnapshot(frame, "dsp1");
+    require(scopeRunLed && scopeRunLed->led && scopeRunLed->led->lit &&
+                scopeButton && scopeButton->button && !scopeButton->button->pressed &&
+                scopeOled && scopeOled->display && scopeOled->display->frame_count > 0 &&
+                scopeBoard && scopeBoard->cycles > 0,
+            "scope firmware runs, commits OLED pixels and lights RUN");
+    const std::uint64_t runCycles = scopeBoard->cycles;
+    const std::uint64_t runFrames = scopeOled->display->frame_count;
+    require(session.apply(daemon::SetButton{"button-dsp1", true}).applied,
+            "scope HOLD button command was accepted");
+    advance(session, 75);
+    frame = session.poll(scopeGpio1);
+    scopeButton = partFrame(frame, "button-dsp1");
+    scopeRunLed = partFrame(frame, "led-dsp1");
+    scopeOled = partFrame(frame, "oled-dsp1");
+    scopeBoard = boardSnapshot(frame, "dsp1");
+    require(frame.probe && frame.probe->pin && frame.probe->pin->voltage < 0.2F &&
+                scopeButton && scopeButton->button && scopeButton->button->pressed,
+            "scope HOLD physically grounds GPIO1");
+    require(scopeBoard && scopeBoard->cycles > runCycles,
+            "HOLD changes firmware output without pausing guest CPU cycles");
+    require(scopeOled && scopeOled->display && scopeOled->display->frame_count == runFrames,
+            "scope keeps its last OLED frame while HOLD is active");
+    require(scopeRunLed && scopeRunLed->led && !scopeRunLed->led->lit,
+            "scope GPIO0 RUN lamp reflects the held state");
+
+    require(session.apply(daemon::SetButton{"button-dsp1", false}).applied,
+            "scope HOLD release command was accepted");
+    advance(session, 75);
+    frame = session.poll(scopeGpio1);
+    scopeRunLed = partFrame(frame, "led-dsp1");
+    scopeOled = partFrame(frame, "oled-dsp1");
+    scopeBoard = boardSnapshot(frame, "dsp1");
+    require(frame.probe && frame.probe->pin && frame.probe->pin->voltage > 3.0F &&
+                scopeBoard && scopeBoard->cycles > runCycles,
+            "scope guest continues and GPIO1 returns high after release");
+    require(scopeRunLed && scopeRunLed->led && scopeRunLed->led->lit &&
+                scopeOled && scopeOled->display && scopeOled->display->frame_count > runFrames,
+            "RUN LED and OLED frame stream resume on release");
+}
+
+void testSynthAndPetControls(char** argv) {
+    Session session = makeSession(argv);
+    advance(session, 1600);
+    daemon::Frame frame = session.poll();
+    require(std::ranges::any_of(frame.audio, [](const daemon::AudioBlock& block) {
+                if (block.voltages.empty()) return false;
+                const auto [low, high] = std::minmax_element(block.voltages.begin(),
+                                                             block.voltages.end());
+                return *high - *low > 0.1F;
+            }),
+            "synth guest creates sampled speaker voltage");
+
+    const sim::Part* pot = nullptr;
+    if (frame.layout) {
+        const auto found = std::ranges::find(frame.layout->parts, "pot-pitch", &sim::Part::id);
+        if (found != frame.layout->parts.end()) pot = &*found;
+    }
+    require(pot != nullptr, "synth guest has a physical analog pot");
+    require(session.apply(daemon::SetKnob{pot->id, 0.83F}).applied,
+            "analog pot typed command was accepted");
+    frame = session.poll();
+    const auto* updatedPot = partFrame(frame, "pot-pitch");
+    require(updatedPot && updatedPot->knob &&
+                std::abs(updatedPot->knob->position - 0.83F) < 0.01F,
+            "analog pot input is reflected in the real DSP device");
+
+    const auto* petButton = partFrame(frame, "button-feed");
+    require(petButton && petButton->button, "pet guest has a real feed button");
+    require(session.apply(daemon::SetButton{"button-feed", true}).applied,
+            "pet feed button command was accepted");
+    advance(session, 900);
+    frame = session.poll();
+    petButton = partFrame(frame, "button-feed");
+    require(petButton && petButton->button && petButton->button->pressed,
+            "pet feed state is visible in its frame");
+    require(std::ranges::any_of(frame.audio, [](const daemon::AudioBlock& block) {
+                return block.source == "piezo-pet" && !block.voltages.empty();
+            }),
+            "pet button produces real sampled piezo voltage");
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 3, "expected uart.elf scope.elf");
-    const auto uart = loadFirmwareImage(argv[1]);
-    const auto scope = loadFirmwareImage(argv[2]);
-    Circuit circuit(uart, scope);
-
-    // 50 ms of guest execution produces an ADC/OLED trace without wall-clock sleeping.
-    circuit.step(75);
-    const auto runBoard = circuit.board(kDsp1BoardIndex);
-    const auto runLed = circuit.led("led-dsp1");
-    const auto runButton = circuit.button("button-dsp1");
-    const auto runOled = circuit.oled("oled-dsp1");
-    const auto adcBeforeHold = circuit.adcSamples(kDsp1BoardIndex, 0).size();
-    const auto gpio1Run = circuit.inspect({kDsp1BoardIndex, 14, 8});
-    require(runBoard.cycles > 0 && runBoard.powered, "scope guest did not execute");
-    require(!runButton.pressed && gpio1Run && gpio1Run->voltage > 3.0f,
-            "scope HOLD input is not released high");
-    require(runLed.lit, "DSP1 GPIO0 RUN lamp did not turn on");
-    require(runOled.frame_count > 0, "scope guest did not commit an OLED frame");
-    require(adcBeforeHold > 0, "scope guest did not consume and retain ADC0 samples");
-
-    const std::uint64_t cyclesBeforeHold = runBoard.cycles;
-    require(circuit.pressButton("button-dsp1"), "scope HOLD button could not be pressed");
-    circuit.step(75);
-    const auto heldBoard = circuit.board(kDsp1BoardIndex);
-    const auto heldLed = circuit.led("led-dsp1");
-    const auto heldButton = circuit.button("button-dsp1");
-    const auto heldOled = circuit.oled("oled-dsp1");
-    const auto gpio1Held = circuit.inspect({kDsp1BoardIndex, 14, 8});
-    const auto adcDuringHold = circuit.adcSamples(kDsp1BoardIndex, 0).size();
-    require(heldButton.pressed && gpio1Held && gpio1Held->voltage < 0.2f,
-            "HOLD button did not pull DSP1 GPIO1 low");
-    require(heldBoard.cycles > cyclesBeforeHold, "HOLD paused CPU/simulation instead of only capture output");
-    require(adcDuringHold > adcBeforeHold, "scope stopped draining/recording ADC0 while held");
-    require(heldOled.frame_count == runOled.frame_count,
-            "scope emitted OLED frames while HOLD was active");
-    require(!heldLed.lit, "GPIO0 RUN lamp stayed lit while HOLD was active");
-
-    require(circuit.releaseButton("button-dsp1"), "scope HOLD button could not be released");
-    circuit.step(75);
-    const auto resumedBoard = circuit.board(kDsp1BoardIndex);
-    const auto resumedLed = circuit.led("led-dsp1");
-    const auto resumedOled = circuit.oled("oled-dsp1");
-    const auto gpio1Resumed = circuit.inspect({kDsp1BoardIndex, 14, 8});
-    require(resumedBoard.cycles > heldBoard.cycles, "scope guest did not continue after HOLD release");
-    require(gpio1Resumed && gpio1Resumed->voltage > 3.0f, "GPIO1 did not return high after release");
-    require(resumedLed.lit, "GPIO0 RUN lamp did not return after HOLD release");
-    require(resumedOled.frame_count > heldOled.frame_count && different(heldOled, resumedOled),
-            "released scope did not commit the latest ADC trace");
-
-    std::cout << "scope HOLD passed: cycles " << runBoard.cycles << " -> " << heldBoard.cycles
-              << " -> " << resumedBoard.cycles << ", ADC " << adcBeforeHold << " -> "
-              << adcDuringHold << ", OLED frames " << runOled.frame_count << " -> "
-              << heldOled.frame_count << " -> " << resumedOled.frame_count << '\n';
+    require(argc == 5, "expected uart.elf scope.elf synth.elf pet.elf");
+    testFourRealFirmwareAndHold(argv);
+    testSynthAndPetControls(argv);
+    std::cout << "workbench M2 runtime Session tests passed\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "workbench runtime test: " << error.what() << '\n';

@@ -1,0 +1,37 @@
+{
+  "id": "synth_case",
+  "mesh": "synth_case.glb",
+  "pins": [],
+  "anchors": {
+    "board_mount": [
+      0,
+      0,
+      0
+    ],
+    "cutout_sound_0": [
+      -0.1651,
+      0.11,
+      -0.0889
+    ],
+    "cutout_crystal_0": [
+      0.1651,
+      0.11,
+      -0.0889
+    ],
+    "cutout_ctrl_0": [
+      -0.1651,
+      0.11,
+      0.1143
+    ],
+    "cutout_ctrl_1": [
+      -0.0127,
+      0.11,
+      0.1143
+    ],
+    "cutout_ctrl_2": [
+      0.1397,
+      0.11,
+      0.1143
+    ]
+  }
+}

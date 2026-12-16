@@ -116,7 +116,7 @@ def perfboard(cols=20, rows=14):
                 p.face(dot[::-1] if back else dot, SILK)
         y = -sign * (d / 2 - 1.52)
         p.text('BITLING', -16, y, z, 1.48, SILK, back=back, width=10)
-        p.text('P20   /   2.54', 15.5, y, z, 1.06, SILK, back=back, width=11)
+        p.text(f'P{cols}   /   2.54', 15.5, y, z, 1.06, SILK, back=back, width=11)
         for side in (-1, 1):
             line = p.ring(rect(side * 4.8, y, 8, 0.13), z)
             p.face(line[::-1] if back else line, SILK)
@@ -175,21 +175,21 @@ def chip(model, pins, rows, isa):
                     p.face(ring[::-1], TIN)
                 prev = ring
             p.face(prev, TIN)
-    p.text(model, -0.98, 0.89, 4.72, 2.02, LASER, width=10.35 if pins == 10 else 14)
-    p.text(f'{isa}    /    BITLING    2616', 0, -1.55, 4.72, 0.91, mark, width=15.89)
-    for i in range(3):
-        p.face(p.ring(rect(width / 2 - 6.75 + i * 0.64, 0.89, 0.34, 1.97), 4.72), mark)
+    if pins == 8:
+        p.text(model, 0, 0.62, 4.72, 1.54, LASER, width=10.52)
+        p.text(isa, 0, -1.14, 4.72, 0.72, mark, width=9.55)
+    else:
+        p.text(model, -0.98, 0.89, 4.72, 2.02, LASER, width=10.35 if pins == 10 else 14)
+        p.text(f'{isa}    /    BITLING    2616', 0, -1.55, 4.72, 0.91, mark, width=15.89)
+        for i in range(3):
+            p.face(p.ring(rect(width / 2 - 6.75 + i * 0.64, 0.89, 0.34, 1.97), 4.72), mark)
     p.face(p.ring([(-width / 2 + x, -depth / 2 + y) for x, y in
                    ((2.35, 1.56), (2.84, 0.73), (3.33, 1.56))], 4.72), mark)
     p.emit()
 
 
-def resistor():
-    p = Part()
-    porcelain = finish('Ceramic', 'ddb079', rough=0.32)
-    red = finish('Red oxide', 'ab171a')
-    brown = finish('Brown enamel', '652b1a')
-    # Bent axial tails with a 0.76 mm bend radius.
+def axial_leads(p):
+    """Bent axial tails with a 0.76 mm bend radius, four grid steps apart."""
     for i, x in enumerate((-2 * PITCH, 2 * PITCH)):
         lead(p, i, x, 0, 1.04)
         side = 2 * i - 1
@@ -202,17 +202,26 @@ def resistor():
                 p.bridge(prev, ring, TIN, True)
             prev = ring
     p.turn(0, 1.8, [(-4.32, 0.3), (4.32, 0.3)], TIN, 12, axis_x=True)
+
+
+def resistor(bands=None):
+    p = Part()
+    porcelain = finish('Ceramic', 'ddb079', rough=0.32)
+    if bands is None:
+        red = finish('Red oxide', 'ab171a')
+        bands = (red, red, finish('Brown enamel', '652b1a'))
+    axial_leads(p)
     profile = [(-3.47, 0.56), (-3.29, 1.02), (-3.02, 1.2), (-2.26, 1.2),
                (-1.92, 1.04), (1.92, 1.04), (2.26, 1.2), (3.02, 1.2),
                (3.29, 1.02), (3.47, 0.56)]
     p.turn(0, 1.8, profile, porcelain, 20, axis_x=True)
-    for x, r, color in ((-2.61, 1.22, red), (-1.34, 1.06, red),
-                        (-0.09, 1.06, brown), (2.61, 1.22, GOLD)):
+    for x, r, color in ((-2.61, 1.22, bands[0]), (-1.34, 1.06, bands[1]),
+                        (-0.09, 1.06, bands[2]), (2.61, 1.22, GOLD)):
         p.turn(0, 1.8, [(x - 0.22, r), (x + 0.22, r)], color, 20, axis_x=True)
     p.emit()
 
 
-def led():
+def led(lens_material=None):
     p = Part()
     for i, x in enumerate((-PITCH / 2, PITCH / 2)):
         lead(p, i, x, 0, 8.65)
@@ -223,8 +232,10 @@ def led():
     p.turn(0, 0, [(11.1, 2.32), (11.4, 2.32), (11.64, 2.02)], STEEL)
     p.emit()
     lens = Part()
+    if lens_material is None:
+        lens_material = finish('Ruby lens', 'ed3016', rough=0.17)
     lens.turn(0, 0, [(11.54, 1.91), (11.96, 1.91), (12.62, 1.76), (13.18, 1.43),
-                     (13.55, 0.92), (13.7, 0.28)], finish('Ruby lens', 'ed3016', rough=0.17))
+                     (13.55, 0.92), (13.7, 0.28)], lens_material)
     lens.emit('led_0', (0, 0, 11.8))
 
 

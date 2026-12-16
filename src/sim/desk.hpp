@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpu.hpp"
+#include "ether.hpp"
 
 #include <array>
 #include <cstddef>
@@ -80,6 +81,48 @@ enum class Pin : std::uint8_t {
     FeedbackCv,
     Tx,
     Rx,
+    Gpio32,
+    Gpio33,
+    Gpio34,
+    Gpio35,
+    Gpio36,
+    Gpio37,
+    Gpio38,
+    Gpio39,
+    Gpio40,
+    Gpio41,
+    Gpio42,
+    Gpio43,
+    Gpio44,
+    Gpio45,
+    Gpio46,
+    Gpio47,
+    Uart1Tx,
+    Uart1Rx,
+    Column0,
+    Column1,
+    Column2,
+    Column3,
+    Column4,
+    Column5,
+    Column6,
+    Column7,
+    Column8,
+    Column9,
+    Row0,
+    Row1,
+    Row2,
+    Row3,
+    BlockPresent,
+    Present,
+    Contact2,
+    Contact3,
+    Contact4,
+    Contact5,
+    I2c0Scl,
+    I2c0Sda,
+    Scl,
+    Sda,
 };
 
 struct PinRef {
@@ -147,6 +190,34 @@ struct OledSnapshot {
     std::uint64_t frame_count = 0;
 };
 
+struct PanelSnapshot {
+    std::string id;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    // Raw row-major RGB565 bytes, most significant byte first.
+    std::vector<std::uint8_t> framebuffer;
+    std::uint64_t frame_count = 0;
+};
+
+struct KeyboardMatrixSnapshot {
+    std::string id;
+    std::array<bool, 40> keys{};
+};
+
+struct EtherSenseSnapshot {
+    std::string id;
+    RfPosition position{};
+    double power_mw = 0.0;
+    double rssi_dbm = -90.0;
+    float voltage = 0.0F;
+};
+
+struct CardSlotSnapshot {
+    std::string id;
+    bool inserted = true;
+    bool available = false;
+};
+
 struct ButtonSnapshot {
     std::string id;
     bool pressed = false;
@@ -190,11 +261,29 @@ public:
     Desk& operator=(const Desk&) = delete;
 
     std::string addBoard(std::string id, Chip chip);
+    // SOC1 RAM may be configured from 4 to 16 MiB; zero selects the default.
+    std::string addBoard(std::string id, Chip chip,
+                         std::size_t soc_ram_bytes);
     void flash(std::string_view board, std::span<const std::uint8_t> image);
     void reset(std::string_view board);
     void setPowered(std::string_view board, bool powered);
     std::uint32_t flashDataWord(std::string_view board) const;
     void setFlashDataWord(std::string_view board, std::uint32_t value);
+
+    std::vector<std::uint8_t> blockImage(std::string_view board) const;
+    bool restoreBlockImage(std::string_view board,
+                           std::span<const std::uint8_t> image);
+    bool blockDirty(std::string_view board) const;
+    void clearBlockDirty(std::string_view board);
+
+    std::string addRfTrx1(std::string id, RfPosition position = {});
+    void attachRfTrx1(std::string_view board, std::string_view id);
+    void setRfPosition(std::string_view id, RfPosition position);
+    std::string addEtherSense(std::string id, RfPosition position = {});
+    void setEtherSensePosition(std::string_view id, RfPosition position);
+    RfEther& rfEther() noexcept;
+    // Called synchronously on the simulation thread; enqueue without blocking.
+    void setRfTxCallback(std::function<void(RfAirFrame)> callback);
 
     // A wireable host UART: Pin::Tx drives the net; Pin::Rx decodes the net.
     // TX bytes are serialized; RX callback runs during step() after a complete
@@ -238,6 +327,13 @@ public:
     std::string addLed(std::string id, float forward_voltage = 2.0F,
                        float max_current_ma = 20.0F);
     std::string addOled(std::string id);
+    std::string addPanel(std::string id, std::uint32_t width,
+                         std::uint32_t height);
+    std::string addKeyboardMatrix(std::string id);
+    void pressKey(std::string_view id, unsigned row, unsigned column);
+    void releaseKey(std::string_view id, unsigned row, unsigned column);
+    std::string addCardSlot(std::string id, bool inserted = true);
+    void setCardInserted(std::string_view id, bool inserted);
     std::string addButton(std::string id);
     std::string addPad(std::string id, std::string board = {});
     std::string addPotentiometer(std::string id,
@@ -269,6 +365,10 @@ public:
     BoardSnapshot board(std::string_view id) const;
     LedSnapshot led(std::string_view id) const;
     OledSnapshot oled(std::string_view id) const;
+    PanelSnapshot panel(std::string_view id) const;
+    KeyboardMatrixSnapshot keyboardMatrix(std::string_view id) const;
+    EtherSenseSnapshot etherSense(std::string_view id) const;
+    CardSlotSnapshot cardSlot(std::string_view id) const;
     ButtonSnapshot button(std::string_view id) const;
     ChronoSnapshot chrono(std::string_view id) const;
     PotentiometerSnapshot potentiometer(std::string_view id) const;

@@ -1,98 +1,117 @@
 #pragma once
 
-#include "circuit.hpp"
+#include "daemon/frame.hpp"
 
 #include <wyrm/render3d.hpp>
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <optional>
-#include <span>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace bitling::workbench {
+
+using Pad = sim::Pad;
 
 enum class CaseMode : std::uint8_t { On, XRay, Off };
 enum class Tool : std::uint8_t { Hand, Place, Iron, Wick, Wire, Probe };
 
-// Presentation-only state for SceneView. Simulation remains authoritative for electrical values.
-struct ViewState final {
-    std::array<glm::mat4, kBoardCount> boards{glm::mat4(1.0f), glm::mat4(1.0f)};
-    wyrm::render3d::Camera camera{};
+// Simulation and audio use metres. One Wyrm unit is 10 cm.
+inline glm::vec3 worldUnits(sim::Vec3 meters) {
+    return glm::vec3(meters.x, meters.y, meters.z) * 10.f;
+}
+
+inline glm::mat4 worldPose(const sim::Transform& transform) {
+    const auto& r = transform.rotationRadians;
+    auto pose = glm::translate(glm::mat4(1), worldUnits(transform.positionMeters));
+    pose = glm::rotate(pose, r.z, {0, 0, 1});
+    pose = glm::rotate(pose, r.y, {0, 1, 0});
+    return glm::rotate(pose, r.x, {1, 0, 0});
+}
+
+struct BoardView final {
+    glm::mat4 pose{1};
     CaseMode caseMode = CaseMode::On;
+    bool underside = false;
+    bool powered = true;
+};
+
+struct ViewState final {
+    sim::Layout layout;
+    std::map<std::string, BoardView> boards;
+    std::map<std::string, daemon::PartFrame> parts;
+    std::uint64_t sampleIndex = 0;
+    wyrm::render3d::Camera camera{};
     Tool tool = Tool::Hand;
     bool inspectorOpen = false;
     bool focusedBoard = false;
     bool boardTransitioning = false;
     std::string placeKind = "led";
-    std::uint8_t selectedBoard = kM0BoardIndex;
-    std::string notice{};
-    std::optional<Pad> hover{};
-    // Active connection origin while drawing a trace/wire; cursor is its world-space preview end.
-    std::optional<Pad> start{};
-    std::optional<glm::vec3> cursor{};
-    std::optional<Pad> probe{};
-    std::optional<Pad> hotPad{};
-    float heat = 0.0f;
-    std::vector<Link> traces{};
-    std::vector<Link> wires{};
-    std::vector<Pad> solder{};
-    std::vector<ComponentPlacement> components{};
-    std::optional<ComponentPlacement> previewComponent{};
-    std::array<bool, kBoardCount> underside{};
-    std::array<bool, kBoardCount> powered{true, true};
-    // Borrowed from Circuit's stable framebuffer snapshot until the next circuit step.
-    std::span<const std::uint8_t> oled{};
+    std::string selectedBoard;
+    std::string notice;
+    std::optional<Pad> hover;
+    std::optional<Pad> start;
+    std::optional<glm::vec3> cursor;
+    std::optional<Pad> probe;
+    std::optional<Pad> hotPad;
+    float heat = 0;
+    std::optional<sim::Part> previewComponent;
 };
 
-// Three-quarter overview tuned to frame both boards in a 16:9 viewport.
-[[nodiscard]] inline ViewState makeDefaultViewState(float aspectRatio = 16.0f / 9.0f) {
+[[nodiscard]] inline ViewState makeDefaultViewState(float aspectRatio = 16.f / 9, bool livingDesk = false) {
     ViewState state;
-    state.boards[0] = glm::translate(glm::mat4(1.0f), {-0.35f, 0.06f, 0.045f});
-    state.boards[1] = glm::translate(glm::mat4(1.0f), {0.31f, 0.075f, -0.035f});
-
-    state.camera.target = {-0.02f, 0.0675f, 0.005f};
-    const float safeAspect = std::isfinite(aspectRatio) && aspectRatio > 0.0f
-                                 ? aspectRatio
-                                 : 16.0f / 9.0f;
-    const float distance = 1.56f * std::max(1.0f, (16.0f / 9.0f) / safeAspect);
-    constexpr float elevation = glm::radians(54.0f);
-    constexpr float azimuth = glm::radians(7.0f);
+    auto& camera = state.camera;
+    camera.target = livingDesk ? glm::vec3(-.045f, .115f, -.27f) : glm::vec3(-.02f, .105f, -.245f);
+    const float aspect = std::isfinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 16.f / 9;
+    const float distance = livingDesk ? 2.72f * std::max(1.f, 1.65f / aspect)
+                                      : 2.40f * std::max(1.f, 1.25f / aspect);
+    const float elevation = glm::radians(livingDesk ? 60.f : 53.f);
+    const float azimuth = glm::radians(livingDesk ? 3.f : 6.f);
     const float horizontal = distance * std::cos(elevation);
-    state.camera.position = state.camera.target +
-                            glm::vec3(horizontal * std::sin(azimuth),
-                                      distance * std::sin(elevation),
-                                      horizontal * std::cos(azimuth));
-    state.camera.verticalFovRadians = glm::radians(32.0f);
-    state.camera.nearPlane = 0.02f;
-    state.camera.farPlane = 12.0f;
-    state.components = makeDefaultComponents();
-    state.wires = makeDefaultWires();
+    camera.position = camera.target + glm::vec3(horizontal * std::sin(azimuth),
+                                                 distance * std::sin(elevation),
+                                                 horizontal * std::cos(azimuth));
+    camera.verticalFovRadians = glm::radians(32.f);
+    camera.nearPlane = .02f;
+    camera.farPlane = 12.f;
     return state;
 }
 
-// Copies the live, value-only simulation view without exposing Wyrm to circuit.*.
-inline void syncViewState(const Circuit& circuit, ViewState& state) {
-    state.components = circuit.components();
-    state.traces = circuit.traces();
-    state.wires = circuit.wires();
-    state.powered = {circuit.board(kM0BoardIndex).powered,
-                     circuit.board(kDsp1BoardIndex).powered};
-    state.oled = circuit.oledFramebuffer();
-    state.solder = circuit.solderPads();
-    for (const auto& trace : state.traces) {
-        for (Pad pad : {trace.from, trace.to}) {
-            if (std::find(state.solder.begin(), state.solder.end(), pad) ==
-                state.solder.end()) {
-                state.solder.push_back(pad);
+// A frame can omit an unchanged layout. Keep the local drag/flip pose and
+// enclosure choice across unrelated edits, but honor actual remote moves.
+inline void syncViewState(const daemon::Frame& frame, ViewState& state) {
+    state.sampleIndex = frame.sampleIndex;
+    if (frame.layout) {
+        std::map<std::string, BoardView> next;
+        for (const auto& board : frame.layout->boards) {
+            auto& view = next[board.id];
+            const auto old = std::ranges::find(state.layout.boards, board.id, &sim::Board::id);
+            if (old != state.layout.boards.end()) view = state.boards.at(board.id);
+            if (old == state.layout.boards.end() || old->transform != board.transform) {
+                view.pose = worldPose(board.transform);
+                // Derive the side from the committed board normal. This also
+                // handles reconnecting to a desk saved with a flipped board.
+                view.underside = view.pose[1].y < 0.f;
             }
+            view.powered = board.powered;
         }
+        state.layout = *frame.layout;
+        state.boards = std::move(next);
+        if (!state.boards.contains(state.selectedBoard))
+            state.selectedBoard = state.layout.boards.empty() ? "" : state.layout.boards.front().id;
+        for (auto* pad : {&state.hover, &state.start, &state.probe, &state.hotPad})
+            if (*pad && !state.boards.contains((*pad)->board)) pad->reset();
+        if (state.previewComponent && !state.boards.contains(state.previewComponent->board))
+            state.previewComponent.reset();
+        state.parts.clear();
     }
+    for (const auto& board : frame.boards) state.boards.at(board.id).powered = board.powered;
+    for (const auto& part : frame.parts) state.parts.insert_or_assign(part.id, part);
 }
 
 } // namespace bitling::workbench

@@ -24,6 +24,10 @@ function(add_bitling_firmware name)
     if(ARGC GREATER 1)
         set(guest_arch "${ARGV1}")
     endif()
+    set(extra_dependencies)
+    if(ARGC GREATER 2)
+        set(extra_dependencies "${ARGV2}")
+    endif()
 
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/boards/${name}/main.c")
     set(output "${CMAKE_CURRENT_BINARY_DIR}/${name}.elf")
@@ -49,6 +53,7 @@ function(add_bitling_firmware name)
             "${source}"
             "${CMAKE_CURRENT_SOURCE_DIR}/sdk/bitling_mmio.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/sdk/crt0.S"
+            ${extra_dependencies}
         VERBATIM
         COMMENT "Building ${guest_arch} ${name} firmware"
     )
@@ -62,6 +67,16 @@ add_bitling_firmware(scope)
 add_bitling_firmware(pingpong)
 add_bitling_firmware(synth rv32imf)
 add_bitling_firmware(pet)
+add_bitling_firmware(motherboard rv32ima_zicsr
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/bitling_system.h")
+add_bitling_firmware(terminal rv32imf
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/bitling_system.h")
+add_bitling_firmware(radio rv32imf
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/bitling_system.h")
+add_bitling_firmware(bus_test rv32i
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/bitling_bus.h")
+add_bitling_firmware(i2c_test rv32i
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/bitling_bus.h")
 
 add_custom_target(firmware ALL
     DEPENDS
@@ -71,4 +86,9 @@ add_custom_target(firmware ALL
         bitling_firmware_pingpong
         bitling_firmware_synth
         bitling_firmware_pet
+        bitling_firmware_motherboard
+        bitling_firmware_terminal
+        bitling_firmware_radio
+        bitling_firmware_bus_test
+        bitling_firmware_i2c_test
 )

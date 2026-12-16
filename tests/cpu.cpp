@@ -30,6 +30,9 @@ public:
         return writeOk;
     }
 
+    std::uint32_t pendingInterrupts() const override { return pending; }
+    std::uint64_t time() const override { return clockTicks; }
+
     std::uint32_t readValue = 0x12345678u;
     std::uint32_t lastRead = 0;
     std::uint32_t lastWrite = 0;
@@ -39,6 +42,8 @@ public:
     Cpu* cpu = nullptr;
     bool readOk = true;
     bool writeOk = true;
+    std::uint32_t pending = 0;
+    std::uint64_t clockTicks = 0;
 };
 
 constexpr std::uint32_t addi(unsigned rd, unsigned rs1, int imm) {
@@ -86,6 +91,15 @@ constexpr std::uint32_t jalr(unsigned rd, unsigned rs1, int imm) {
          | (rs1 << 15) | (rd << 7) | 0x67u;
 }
 
+constexpr std::uint32_t slli(unsigned rd, unsigned rs1, unsigned shamt) {
+    return (shamt << 20) | (rs1 << 15) | (1u << 12) | (rd << 7) | 0x13u;
+}
+
+constexpr std::uint32_t amo(unsigned funct5, unsigned rd, unsigned rs1, unsigned rs2) {
+    return (funct5 << 27) | (rs2 << 20) | (rs1 << 15)
+         | (2u << 12) | (rd << 7) | 0x2fu;
+}
+
 constexpr std::uint32_t csr(unsigned funct3, unsigned rd, unsigned source,
                             std::uint16_t address) {
     return (static_cast<std::uint32_t>(address) << 20) | (source << 15)
@@ -131,6 +145,52 @@ void put32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t v
     for (unsigned i = 0; i < 4; ++i) {
         bytes[offset + i] = static_cast<std::uint8_t>(value >> (8u * i));
     }
+}
+
+void writePhysicalWord(Cpu& cpu, std::uint32_t address, std::uint32_t value) {
+    const std::array<std::uint8_t, 4> bytes{
+        static_cast<std::uint8_t>(value),
+        static_cast<std::uint8_t>(value >> 8),
+        static_cast<std::uint8_t>(value >> 16),
+        static_cast<std::uint8_t>(value >> 24)
+    };
+    assert(cpu.writeDebugMemory(address, bytes));
+}
+
+std::vector<std::uint8_t> highVirtualElf(std::uint32_t loadAddress,
+                                         std::uint32_t memorySize = 8u) {
+    std::vector<std::uint8_t> elf(0x114u, 0);
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 1; elf[5] = 1; elf[6] = 1;
+    put16(elf, 16, 2);
+    put16(elf, 18, 243);
+    put32(elf, 20, 1);
+    put32(elf, 24, 0);
+    put32(elf, 28, 52);
+    put16(elf, 40, 52);
+    put16(elf, 42, 32);
+    put16(elf, 44, 2);
+    put32(elf, 52, 1);      // PT_LOAD startup
+    put32(elf, 56, 0x100);
+    put32(elf, 60, 0);
+    put32(elf, 64, 0);
+    put32(elf, 68, 12);
+    put32(elf, 72, 12);
+    put32(elf, 76, 5);      // R|X
+    put32(elf, 80, 0x100);
+    put32(elf, 84, 1);      // PT_LOAD high virtual kernel segment
+    put32(elf, 88, 0x110);
+    put32(elf, 92, 0xc0000000u);
+    put32(elf, 96, loadAddress);
+    put32(elf, 100, 4);
+    put32(elf, 104, memorySize);
+    put32(elf, 108, 6);     // R|W
+    put32(elf, 112, 1);
+    put32(elf, 0x100, lui(1, loadAddress >> 12));
+    put32(elf, 0x104, load(2, 2, 1, 0));
+    put32(elf, 0x108, 0x0000006fu); // JAL x0,0
+    put32(elf, 0x110, 0x76543210u);
+    return elf;
 }
 
 void testIntegerAndMemory() {
@@ -191,6 +251,38 @@ void testByteHalfwordMemory() {
     assert(cpu.reg(6) == 0x123u);
     assert(cpu.reg(7) == 0xffff8000u);
     assert(cpu.reg(8) == 0x8000u);
+}
+
+void testFlashFetchBoundary() {
+    std::vector<std::uint8_t> image(64u * 1024u, 0);
+    put32(image, image.size() - 4u, addi(1, 0, 42));
+    Cpu cpu(Chip::M0);
+    cpu.flash(image);
+    TestMmio io;
+    std::vector<std::uint32_t> registers(33);
+    assert(cpu.readDebugRegisters(registers));
+    registers[32] = 64u * 1024u - 4u;
+    assert(cpu.writeDebugRegisters(registers));
+    cpu.run(1, io);
+    assert(cpu.reg(1) == 42u && cpu.pc() == 64u * 1024u);
+    cpu.run(1, io);
+    assert(cpu.fault() == 1u);
+    assert(cpu.csr(0x341) == 64u * 1024u);
+    assert(cpu.csr(0x343) == 64u * 1024u);
+}
+
+void testIllegalZeroIsStillAnInstructionTrap() {
+    const std::array<std::uint8_t, 4> zero{};
+    TestMmio io;
+    for (const Chip chip : {Chip::M0, Chip::DSP1}) {
+        Cpu cpu(chip);
+        cpu.flash(zero);
+        cpu.run(3, io);
+        assert(cpu.cycles() == 3u);
+        assert(cpu.pc() == 0u && cpu.fault() == 2u);
+        assert(cpu.csr(0x342) == 2u && cpu.csr(0x343) == 0u);
+        assert(cpu.csr(0xb02) == 0u); // trap attempts do not retire
+    }
 }
 
 void testMmioAndAccessFaults() {
@@ -356,6 +448,317 @@ void testMachineCsrs() {
     assert(cpu.reg(3) == 4u);
     assert(cpu.reg(4) == 4u);
     assert(cpu.csr(0x301) == 0x40000100u); // RV32I
+}
+
+void testSocConfigAndAtomics() {
+    Cpu soc(Chip::SOC1);
+    assert(soc.reg(2) == 0x20800000u);
+    assert(soc.csr(0x301) == 0x40001101u); // RV32IMA
+    assert(soc.debugRegisterCount() == 33u);
+    Cpu soc4MiB(Chip::SOC1, 4u * 1024u * 1024u);
+    assert(soc4MiB.reg(2) == 0x20400000u);
+    Cpu soc16MiB(Chip::SOC1, 16u * 1024u * 1024u);
+    assert(soc16MiB.reg(2) == 0x21000000u);
+    bool rejected = false;
+    try {
+        Cpu invalid(Chip::SOC1, 3u * 1024u * 1024u);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    assert(rejected);
+
+    std::vector<std::uint8_t> image;
+    append(image, lui(1, 0x20000));
+    append(image, addi(1, 1, 0x100));
+    append(image, addi(2, 0, 5));
+    append(image, amo(0x02, 3, 1, 0)); // LR.W -> 0
+    append(image, addi(4, 0, 7));
+    append(image, amo(0x03, 5, 1, 4)); // SC.W succeeds
+    append(image, amo(0x02, 6, 1, 0)); // LR.W -> 7
+    append(image, addi(8, 0, 9));
+    append(image, store(2, 8, 1, 4)); // any intervening store may break reservation
+    append(image, amo(0x03, 7, 1, 4)); // SC.W fails
+    append(image, amo(0x00, 9, 1, 2)); // AMOADD.W: old 7, new 12
+    append(image, amo(0x01, 10, 1, 4)); // AMOSWAP.W: old 12, new 7
+    append(image, amo(0x10, 11, 1, 2)); // AMOMIN.W: old 7, new 5
+    append(image, amo(0x1c, 12, 1, 8)); // AMOMAXU.W: old 5, new 9
+    append(image, amo(0x04, 14, 1, 2)); // AMOXOR.W: old 9, new 12
+    append(image, amo(0x08, 15, 1, 4)); // AMOOR.W: old 12, new 15
+    append(image, amo(0x0c, 16, 1, 8)); // AMOAND.W: old 15, new 9
+    append(image, addi(17, 0, -1));
+    append(image, amo(0x10, 18, 1, 17)); // signed minimum
+    append(image, amo(0x14, 19, 1, 2)); // signed maximum
+    append(image, amo(0x18, 20, 1, 17)); // unsigned minimum
+    append(image, amo(0x1c, 21, 1, 4)); // unsigned maximum
+    append(image, load(2, 13, 1, 0));
+    soc.flash(image);
+    TestMmio io;
+    soc.run(24, io);
+    assert(soc.reg(3) == 0u && soc.reg(5) == 0u);
+    assert(soc.reg(6) == 7u && soc.reg(7) == 1u);
+    assert(soc.reg(9) == 7u && soc.reg(10) == 12u);
+    assert(soc.reg(11) == 7u && soc.reg(12) == 5u);
+    assert(soc.reg(13) == 7u);
+    assert(soc.reg(14) == 9u && soc.reg(15) == 12u && soc.reg(16) == 15u);
+    assert(soc.reg(18) == 9u && soc.reg(19) == 0xffffffffu);
+    assert(soc.reg(20) == 5u && soc.reg(21) == 5u);
+
+    image.clear();
+    append(image, amo(0x00, 3, 1, 2));
+    Cpu m0(Chip::M0);
+    m0.flash(image);
+    m0.run(1, io);
+    assert(m0.fault() == 2u);
+}
+
+void testSocSv32TranslationAndFaults() {
+    std::vector<std::uint8_t> image(0x200u, 0);
+    const auto putInstruction = [&](std::size_t address, std::uint32_t inst) {
+        put32(image, address, inst);
+    };
+    putInstruction(0x00, addi(1, 0, 0x80));
+    putInstruction(0x04, csr(1, 0, 1, 0x305)); // mtvec
+    putInstruction(0x08, lui(1, 0x80020)); // satp: Sv32, root PPN 0x20000
+    putInstruction(0x0c, csr(1, 0, 1, 0x180));
+    putInstruction(0x10, addi(1, 0, 1));
+    putInstruction(0x14, slli(1, 1, 11)); // MPP = S
+    putInstruction(0x18, csr(1, 0, 1, 0x300));
+    putInstruction(0x1c, addi(1, 0, 0x100));
+    putInstruction(0x20, csr(1, 0, 1, 0x341)); // mepc
+    putInstruction(0x24, 0x30200073u); // MRET to S-mode code
+
+    putInstruction(0x80, csr(2, 12, 0, 0x342)); // mcause
+    putInstruction(0x84, csr(2, 13, 0, 0x343)); // mtval
+    putInstruction(0x88, csr(2, 14, 0, 0x341)); // mepc
+    putInstruction(0x8c, addi(14, 14, 4));
+    putInstruction(0x90, csr(1, 0, 14, 0x341));
+    putInstruction(0x94, 0x30200073u);
+
+    putInstruction(0x100, lui(8, 0x40002)); // VA 0x40002000 -> PA 0x20003000
+    putInstruction(0x104, load(2, 9, 8, 0));
+    putInstruction(0x108, lui(10, 0x50000)); // unmapped root-level VPN
+    putInstruction(0x10c, load(2, 11, 10, 0));
+
+    Cpu cpu(Chip::SOC1);
+    cpu.flash(image);
+    writePhysicalWord(cpu, 0x20000000u, 0x08000401u); // root[0] -> 0x20001000
+    writePhysicalWord(cpu, 0x20000400u, 0x08000801u); // root[256] -> 0x20002000
+    writePhysicalWord(cpu, 0x20001000u, 0x0000004bu); // S RX identity map for flash
+    writePhysicalWord(cpu, 0x20002008u, 0x08000cc7u); // S RWAD map VA 0x40002000
+    writePhysicalWord(cpu, 0x20003000u, 0xdecafbadU);
+    TestMmio io;
+    cpu.run(20, io);
+    assert(cpu.reg(9) == 0xdecafbadU);
+    assert(cpu.reg(12) == 13u);
+    assert(cpu.reg(13) == 0x50000000u);
+    assert(cpu.reg(14) == 0x110u);
+    assert(cpu.pc() == 0x110u);
+    assert(cpu.csr(0x342) == 13u && cpu.csr(0x343) == 0x50000000u);
+
+    std::vector<std::uint8_t> userImage = image;
+    put32(userImage, 0x10, addi(1, 0, 0)); // MPP=U rather than S
+    Cpu user(Chip::SOC1);
+    user.flash(userImage);
+    writePhysicalWord(user, 0x20000000u, 0x08000401u);
+    writePhysicalWord(user, 0x20000400u, 0x08000801u);
+    writePhysicalWord(user, 0x20001000u, 0x0000004bu); // U bit clear on code page
+    writePhysicalWord(user, 0x20002008u, 0x08000cc7u);
+    writePhysicalWord(user, 0x20003000u, 0xdecafbadU);
+    user.run(17, io);
+    assert(user.reg(12) == 12u);
+    assert(user.reg(13) == 0x100u);
+    assert(user.reg(14) == 0x104u);
+
+    std::vector<std::uint8_t> dirtyImage = image;
+    put32(dirtyImage, 0x108, store(2, 9, 8, 0));
+    Cpu dirty(Chip::SOC1);
+    dirty.flash(dirtyImage);
+    writePhysicalWord(dirty, 0x20000000u, 0x08000401u);
+    writePhysicalWord(dirty, 0x20000400u, 0x08000801u);
+    writePhysicalWord(dirty, 0x20001000u, 0x0000004bu);
+    writePhysicalWord(dirty, 0x20002008u, 0x08000c47u); // W but D=0
+    writePhysicalWord(dirty, 0x20003000u, 0xdecafbadU);
+    dirty.run(13, io);
+    std::array<std::uint8_t, 4> pteBytes{};
+    assert(dirty.readDebugMemory(0x20002008u, pteBytes));
+    assert((pteBytes[0] & 0x80u) != 0u); // hardware set PTE.D on the store
+
+    Cpu access(Chip::SOC1);
+    access.flash(image);
+    writePhysicalWord(access, 0x20000000u, 0x08000401u);
+    writePhysicalWord(access, 0x20000400u, 0x08000801u);
+    writePhysicalWord(access, 0x20001000u, 0x0000004bu);
+    writePhysicalWord(access, 0x20002008u, 0x08000c87u); // A=0 causes a load page fault
+    writePhysicalWord(access, 0x20003000u, 0xdecafbadU);
+    access.run(12, io);
+    assert(access.reg(9) == 0xdecafbadU);
+    assert(access.readDebugMemory(0x20002008u, pteBytes));
+    assert((pteBytes[0] & 0x40u) != 0u); // hardware set PTE.A on the load
+
+    Cpu permission(Chip::SOC1);
+    permission.flash(dirtyImage);
+    writePhysicalWord(permission, 0x20000000u, 0x08000401u);
+    writePhysicalWord(permission, 0x20000400u, 0x08000801u);
+    writePhysicalWord(permission, 0x20001000u, 0x0000004bu);
+    writePhysicalWord(permission, 0x20002008u, 0x08000cc3u); // no write permission
+    writePhysicalWord(permission, 0x20003000u, 0xdecafbadU);
+    permission.run(13, io);
+    assert(permission.csr(0x342) == 15u);
+    assert(permission.csr(0x343) == 0x40002000u);
+
+    Cpu superpage(Chip::SOC1);
+    superpage.flash(image);
+    writePhysicalWord(superpage, 0x20000000u, 0x08000401u);
+    writePhysicalWord(superpage, 0x20000400u, 0x080004c7u); // level-1 PPN0 is not aligned
+    writePhysicalWord(superpage, 0x20001000u, 0x0000004bu);
+    superpage.run(12, io);
+    assert(superpage.csr(0x342) == 13u);
+    assert(superpage.csr(0x343) == 0x40002000u);
+}
+
+void testSocInterruptsWfiAndTime() {
+    std::vector<std::uint8_t> image;
+    append(image, csr(2, 3, 0, 0xc01)); // time low
+    append(image, csr(2, 5, 0, 0xc81)); // time high
+    append(image, addi(1, 0, 0x80));
+    append(image, csr(1, 0, 1, 0x304)); // enable MTIP locally
+    append(image, 0x10500073u); // WFI
+    append(image, addi(4, 0, 99));
+    Cpu waiting(Chip::SOC1);
+    waiting.flash(image);
+    TestMmio io;
+    io.clockTicks = 0x112233445566ull;
+    waiting.run(5, io);
+    assert(waiting.cycles() == 5u && waiting.pc() == 20u);
+    assert(waiting.reg(3) == 0x33445566u);
+    assert(waiting.reg(5) == 0x1122u);
+    waiting.run(10, io); // idle WFI consumes no extra CPU cycles
+    assert(waiting.cycles() == 5u && waiting.pc() == 20u);
+    io.pending = 1u << 7; // MTIP wakes WFI; MIE is globally disabled
+    waiting.run(1, io);
+    assert(waiting.cycles() == 6u && waiting.reg(4) == 99u);
+
+    const auto runMachineInterrupt = [](std::uint32_t pending, std::uint32_t cause) {
+        std::vector<std::uint8_t> program;
+        append(program, addi(1, 0, 0x80));
+        append(program, csr(1, 0, 1, 0x305)); // mtvec
+        const std::uint32_t enabledInterrupt = 1u << cause;
+        if (enabledInterrupt <= 2047u) {
+            append(program, addi(1, 0, static_cast<int>(enabledInterrupt)));
+        } else {
+            append(program, lui(1, 1));
+            append(program, addi(1, 1, -2048));
+        }
+        append(program, csr(1, 0, 1, 0x304)); // MTIE
+        append(program, addi(1, 0, 8));
+        append(program, csr(1, 0, 1, 0x300)); // MIE
+        const std::uint32_t interruptedPc = static_cast<std::uint32_t>(program.size());
+        // Handler inspects the interrupt and its interrupted PC.
+        while (program.size() < 0x80u) append(program, 0x00000013u);
+        append(program, csr(2, 4, 0, 0x342));
+        append(program, csr(2, 5, 0, 0x341));
+        append(program, addi(6, 0, 42));
+        Cpu cpu(Chip::SOC1);
+        cpu.flash(program);
+        TestMmio mmio;
+        mmio.pending = pending;
+        cpu.run(static_cast<std::uint32_t>(interruptedPc / 4u) + 3u, mmio);
+        assert(cpu.reg(4) == (0x80000000u | cause));
+        assert(cpu.reg(5) == interruptedPc);
+        assert(cpu.reg(6) == 42u);
+    };
+    runMachineInterrupt(1u << 7, 7u);  // CLINT MTIP
+    runMachineInterrupt(1u << 11, 11u); // PLIC MEIP
+
+    std::vector<std::uint8_t> supervisor;
+    append(supervisor, addi(1, 0, 0x80));
+    append(supervisor, csr(1, 0, 1, 0x305)); // mtvec
+    append(supervisor, addi(1, 0, 0xa0));
+    append(supervisor, csr(1, 0, 1, 0x105)); // stvec
+    append(supervisor, addi(1, 0, 1u << 5));
+    append(supervisor, csr(1, 0, 1, 0x303)); // delegate STIP
+    append(supervisor, csr(1, 0, 1, 0x304)); // enable STIE
+    append(supervisor, addi(1, 0, 1));
+    append(supervisor, slli(1, 1, 11));
+    append(supervisor, addi(1, 1, 2)); // MPP=S, SIE=1
+    append(supervisor, csr(1, 0, 1, 0x300));
+    append(supervisor, addi(1, 0, 0x40));
+    append(supervisor, csr(1, 0, 1, 0x341));
+    append(supervisor, addi(1, 0, 1u << 5));
+    append(supervisor, csr(1, 0, 1, 0x344)); // M-mode sets software STIP
+    append(supervisor, 0x30200073u); // MRET to S
+    while (supervisor.size() < 0xa0u) append(supervisor, 0x00000013u);
+    append(supervisor, csr(2, 4, 0, 0x142)); // S-mode handler: scause
+    append(supervisor, csr(2, 5, 0, 0x141)); // sepc
+    Cpu sCpu(Chip::SOC1);
+    sCpu.flash(supervisor);
+    TestMmio sIo;
+    sCpu.run(18, sIo);
+    assert(sCpu.reg(4) == (0x80000000u | 5u));
+    assert(sCpu.reg(5) == 0x40u);
+    assert(sCpu.csr(0x144) == (1u << 5)); // delegated STIP visible through SIP
+}
+
+void testSocSupervisorEcallAndReturns() {
+    std::vector<std::uint8_t> image(0x100u, 0);
+    put32(image, 0x00, addi(1, 0, 0x80));
+    put32(image, 0x04, csr(1, 0, 1, 0x305)); // mtvec
+    put32(image, 0x08, addi(1, 0, 1));
+    put32(image, 0x0c, slli(1, 1, 11)); // MPP=S
+    put32(image, 0x10, csr(1, 0, 1, 0x300));
+    put32(image, 0x14, addi(1, 0, 0x40));
+    put32(image, 0x18, csr(1, 0, 1, 0x341));
+    put32(image, 0x1c, 0x30200073u); // MRET to S
+    put32(image, 0x40, 0x12000073u); // SFENCE.VMA is a no-op without a TLB
+    put32(image, 0x44, addi(1, 0, 0x60));
+    put32(image, 0x48, csr(1, 0, 1, 0x141)); // S-mode sepc for SRET
+    put32(image, 0x4c, 0x00000073u); // S ECALL (delegation disabled -> M)
+    put32(image, 0x50, 0x10200073u); // SRET to U
+    put32(image, 0x60, addi(5, 0, 99));
+    put32(image, 0x80, csr(2, 3, 0, 0x342)); // M handler observes cause
+    put32(image, 0x84, csr(2, 4, 0, 0x341)); // and faulting PC
+    put32(image, 0x88, addi(4, 4, 4));
+    put32(image, 0x8c, csr(1, 0, 4, 0x341));
+    put32(image, 0x90, 0x30200073u);
+
+    Cpu cpu(Chip::SOC1);
+    cpu.flash(image);
+    TestMmio io;
+    cpu.run(19, io);
+    assert(cpu.reg(3) == 9u);
+    assert(cpu.reg(4) == 0x50u);
+    assert(cpu.reg(5) == 99u);
+    assert(cpu.csr(0x342) == 9u && cpu.csr(0x341) == 0x50u);
+}
+
+void testSocDelegatedSupervisorEcall() {
+    std::vector<std::uint8_t> image(0x100u, 0);
+    put32(image, 0x00, addi(1, 0, 0x80));
+    put32(image, 0x04, csr(1, 0, 1, 0x305));
+    put32(image, 0x08, addi(1, 0, 0xa0));
+    put32(image, 0x0c, csr(1, 0, 1, 0x105)); // stvec
+    put32(image, 0x10, addi(1, 0, 1 << 9));
+    put32(image, 0x14, csr(1, 0, 1, 0x302)); // delegate S ECALL
+    put32(image, 0x18, addi(1, 0, 1));
+    put32(image, 0x1c, slli(1, 1, 11));
+    put32(image, 0x20, csr(1, 0, 1, 0x300)); // MPP=S
+    put32(image, 0x24, addi(1, 0, 0x40));
+    put32(image, 0x28, csr(1, 0, 1, 0x341));
+    put32(image, 0x2c, 0x30200073u);
+    put32(image, 0x40, 0x00000073u); // S ECALL delegated back to S
+    put32(image, 0x44, addi(5, 0, 99));
+    put32(image, 0xa0, csr(2, 3, 0, 0x142)); // scause
+    put32(image, 0xa4, csr(2, 4, 0, 0x141)); // sepc
+    put32(image, 0xa8, addi(4, 4, 4));
+    put32(image, 0xac, csr(1, 0, 4, 0x141));
+    put32(image, 0xb0, 0x10200073u); // SRET to S after ECALL
+    Cpu cpu(Chip::SOC1);
+    cpu.flash(image);
+    TestMmio io;
+    cpu.run(19, io);
+    assert(cpu.reg(3) == 9u && cpu.reg(4) == 0x44u);
+    assert(cpu.reg(5) == 99u);
+    assert(cpu.csr(0x342) == 0u && cpu.csr(0x142) == 9u);
 }
 
 void testFloatingPoint() {
@@ -635,6 +1038,12 @@ void testTrapReturnAndMalformedImages() {
         put32(elf, 0x100 + i * 4, program[i]);
     }
     put32(elf, 0x120, 0x76543210u);
+    Cpu socElf(Chip::SOC1);
+    socElf.flash(elf);
+    socElf.run(7, io);
+    assert(socElf.reg(2) == 0x76543210u); // SOC1 mold-style SRAM VMA initialization
+    assert(socElf.reg(5) == 0x76543210u); // physical flash LMA is retained
+
     Cpu elfCpu(Chip::M0);
     elfCpu.flash(elf);
     elfCpu.run(7, io);
@@ -669,18 +1078,64 @@ void testTrapReturnAndMalformedImages() {
     assert(rejected);
 }
 
+void testSocHighVirtualElfLoadBounds() {
+    constexpr std::uint32_t dataAddress = 0x20001000u;
+    Cpu cpu(Chip::SOC1);
+    cpu.flash(highVirtualElf(dataAddress));
+    TestMmio io;
+    cpu.run(2, io);
+    assert(cpu.reg(2) == 0x76543210u);
+    std::array<std::uint8_t, 4> bss{};
+    assert(cpu.readDebugMemory(dataAddress + 4u, bss));
+    const std::array<std::uint8_t, 4> zeros{};
+    assert(bss == zeros);
+    std::array<std::uint8_t, 1> highVirtualByte{};
+    assert(!cpu.readDebugMemory(0xc0000000u, highVirtualByte));
+
+    Cpu flashLma(Chip::SOC1);
+    flashLma.flash(highVirtualElf(0x1000u));
+    flashLma.run(2, io);
+    assert(flashLma.reg(2) == 0x76543210u);
+    assert(flashLma.readDebugMemory(0x1004u, bss));
+    assert(bss == zeros);
+
+    const std::uint32_t oldPc = cpu.pc();
+    const std::uint64_t oldCycles = cpu.cycles();
+    const auto rejects = [](Cpu& target, std::uint32_t lma) {
+        bool rejected = false;
+        try {
+            target.flash(highVirtualElf(lma));
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        return rejected;
+    };
+    assert(rejects(cpu, 0x207ffffcu)); // file fits, p_memsz crosses the RAM end
+    assert(cpu.pc() == oldPc && cpu.cycles() == oldCycles);
+    assert(rejects(cpu, 0x20800000u)); // begins beyond default SOC1 RAM
+    assert(rejects(cpu, 0x001ffffcu)); // file fits, p_memsz crosses Flash end
+}
+
 } // namespace
 
 int main() {
     testIntegerAndMemory();
     testByteHalfwordMemory();
+    testFlashFetchBoundary();
+    testIllegalZeroIsStillAnInstructionTrap();
     testMmioAndAccessFaults();
     testMultiplyDivideAndChipGating();
     testMachineCsrs();
+    testSocConfigAndAtomics();
+    testSocSv32TranslationAndFaults();
+    testSocInterruptsWfiAndTime();
+    testSocSupervisorEcallAndReturns();
+    testSocDelegatedSupervisorEcall();
     testFloatingPoint();
     testRoundingModesAndFenv();
     testReservedDynamicRoundingMode();
     testDebugRegistersAndMemory();
     testDebugBreakpointsAndSingleStep();
     testTrapReturnAndMalformedImages();
+    testSocHighVirtualElfLoadBounds();
 }

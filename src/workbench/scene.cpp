@@ -7,11 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace bitling::workbench {
 namespace {
@@ -21,16 +24,19 @@ using glm::mat4;
 using glm::vec3;
 
 constexpr vec3 up{0, 1, 0};
-// One Wyrm unit is 10 cm. The 20x14 hole grid is centered on the top solder mask.
-constexpr vec3 grid(float x, float z, float y = 0) {
-    return {(x - 9.5f) * .0254f, y, (z - 6.5f) * .0254f};
-}
 
 mat4 anchor(const wyrm::assets::ModelData& model, const char* name) {
     const auto it = std::ranges::find(model.nodes, name, &wyrm::assets::ModelNode::name);
     if (it == model.nodes.end()) throw std::runtime_error(model.source.string() + ": missing " + name);
     const auto pose = sampleAnimation(model.skeleton, {}, 0);
     return pose.nodeWorldMatrices.at(it - model.nodes.begin());
+}
+
+const sim::Board& substrate(const ViewState& state, const std::string& id) {
+    const auto& boards = state.layout.boards;
+    const auto it = std::ranges::find(boards, id, &sim::Board::id);
+    if (it == boards.end()) throw std::runtime_error("unknown board: " + id);
+    return *it;
 }
 
 // A 10 cm repeat, with 1 cm squares and mm graduations on the heavier lines.
@@ -55,7 +61,7 @@ ImageData cuttingMat() {
     return image;
 }
 
-MaterialHandle displayMaterial(Renderer& renderer, std::span<const std::uint8_t> pages) {
+MaterialHandle displayMaterial(Renderer& renderer, std::span<const std::uint8_t> pages, bool scope) {
     // Wyrm's sampler is linear-repeat. Expand the OLED cells before filtering and
     // leave a hairline dark gutter, so neighboring pixels stay distinct up close.
     constexpr int scale = 4;
@@ -66,7 +72,7 @@ MaterialHandle displayMaterial(Renderer& renderer, std::span<const std::uint8_t>
         for (unsigned u = 0; u < image.width; ++u) {
             const unsigned x = u / scale, y = v / scale;
             const bool lit = (pages[(y / 8) * 128 + x] >> (y % 8)) & 1;
-            const bool tick = u % (16 * scale) == 0 || v % (16 * scale) == 0;
+            const bool tick = scope && (u % (16 * scale) == 0 || v % (16 * scale) == 0);
             const bool gutter = (u % scale == 0 || v % scale == 0);
             // A dark border texel prevents light leaking to the opposite edge.
             const bool edge = !u || !v || u + 1 == image.width || v + 1 == image.height;
@@ -77,8 +83,42 @@ MaterialHandle displayMaterial(Renderer& renderer, std::span<const std::uint8_t>
         }
     }
     auto texture = renderer.createTexture(image);
+    const vec3 glow = scope ? vec3(.12f, 2.6f, 3.4f) : vec3(.4f, 2.2f, .92f);
     return renderer.createMaterial({.baseColor = {.01f, .05f, .07f, 1}, .roughness = .28f,
-                                    .emissive = {.12f, 2.6f, 3.4f}, .baseColorTexture = texture,
+                                    .emissive = glow, .baseColorTexture = texture,
+                                    .emissiveTexture = texture});
+}
+
+MaterialHandle panelMaterial(Renderer& renderer, const PanelSnapshot& panel) {
+    // SPI sends the most significant byte first. Decode explicitly rather than
+    // aliasing as uint16_t, and replicate texels for Wyrm's linear sampler.
+    const auto w = panel.width, h = panel.height;
+    if (!w || !h || w > 320 || h > 240 || panel.framebuffer.size() != 2 * w * h)
+        throw std::invalid_argument("invalid RGB565 panel: " + panel.id);
+    ImageData image{w * 2, h * 2, {}, ImageColorSpace::SRGB};
+    image.rgba8.resize(image.width * image.height * 4);
+    const auto* src = panel.framebuffer.data();
+    for (unsigned y = 0; y < h; ++y) {
+        auto* row = image.rgba8.data() + 2 * y * image.width * 4;
+        for (unsigned x = 0; x < w; ++x, src += 2) {
+            const unsigned rgb = (unsigned(src[0]) << 8) | src[1];
+            auto* pixel = row + x * 8;
+            pixel[0] = (rgb >> 11) * 255 / 31;
+            pixel[1] = ((rgb >> 5) & 63) * 255 / 63;
+            pixel[2] = (rgb & 31) * 255 / 31;
+            pixel[3] = 255;
+            std::copy_n(pixel, 4, pixel + 4);
+        }
+        // Linear-repeat otherwise wraps column zero's text onto the far right.
+        std::fill_n(row, 4, 0);
+        std::fill_n(row + image.width * 4 - 4, 4, 0);
+        std::copy_n(row, image.width * 4, row + image.width * 4);
+    }
+    std::fill_n(image.rgba8.begin(), image.width * 4, 0);
+    std::fill_n(image.rgba8.end() - image.width * 4, image.width * 4, 0);
+    const auto texture = renderer.createTexture(image);
+    return renderer.createMaterial({.baseColor = {.05f, .05f, .05f, 1}, .roughness = .62f,
+                                    .emissive = vec3(1.65f), .baseColorTexture = texture,
                                     .emissiveTexture = texture});
 }
 
@@ -105,25 +145,34 @@ struct Cable {
     vec3 a, b;
     vec3 exitA, exitB;
     float lane = 0;
+    bool internal = false;
+    vec3 bowDirection{0, 0, 1};
     bool operator==(const Cable&) const = default;
 };
 
 // Sweep the insulation using parallel-transported rings. Exit tangents follow
 // each socket; the span droops under gravity between the two strain reliefs.
 MeshData sweep(const Cable& cable, bool trace) {
-    const auto& [a, b, exitA, exitB, lane] = cable;
+    const auto& [a, b, exitA, exitB, lane, internal, bowDirection] = cable;
     const float span = glm::distance(a, b);
     const float rise = std::min(.24f, .026f + span * (.44f + lane * .07f));
-    const float bow = std::min(.32f, span * (.73f - lane * .16f));
-    const int steps = trace ? 1 : 48;
-    const float radius = trace ? .0029f : .008f;
+    const float bow = std::min(.32f, span * .73f) * (1 - .22f * lane);
+    const int steps = trace ? 1 : internal ? 16 : 48;
+    const float radius = trace ? .0029f : internal ? .0037f : .008f;
     auto position = [&](float t) {
         if (trace) return glm::mix(a, b, t);
         const float arch = 4 * t * (1 - t);
+        if (internal) {
+            // Short insulated runs tuck beneath the PCB inside the housing.
+            const vec3 side{a.z - b.z, 0, b.x - a.x};
+            return glm::mix(a, b, glm::smoothstep(0.f, 1.f, t)) +
+                   arch * (side * (.06f * lane) - up * (.018f + .006f * lane));
+        }
         const float sag = span * .37f * (std::cosh(1.25f) - std::cosh(2.5f * (t - .5f)));
+        const float bend = bowDirection.z < 0 ? glm::smoothstep(0.f, 1.f, arch) : arch * arch;
         vec3 p = glm::mix(a, b, glm::smoothstep(0.f, 1.f, t))
                + glm::mix(exitA, exitB, t) * arch * rise
-               + vec3(0, -sag, bow) * arch * arch;
+               + bowDirection * bow * bend - up * sag * arch * arch;
         p.y = std::max(p.y, radius);
         return p;
     };
@@ -159,13 +208,24 @@ struct SceneView::Impl {
     Renderer& renderer;
     wyrm::Scene scene;
     std::map<std::string, std::vector<SceneObject>> kit;
-    mat4 caseMount{1};
+    std::map<std::string, mat4> caseMount;
     vec3 cableOut{};
     SceneObject smoke;
     MeshHandle straight;
-    MaterialHandle glass, smokedGlass, screen, off, indicator, copper;
+    MaterialHandle glass, smokedGlass, off, indicator, flash, copper;
     std::array<MaterialHandle, 3> insulation;
-    std::array<std::uint8_t, kOledFramebufferBytes> previous{};
+    struct Screen {
+        std::vector<std::uint8_t> previous;
+        MaterialHandle material;
+        bool scope = false;
+        unsigned panelWidth = 0;
+    };
+    std::map<std::string, Screen> screens;
+    struct Burn {
+        std::uint64_t events = 0;
+        std::uint64_t start = 0;
+    };
+    std::map<std::string, Burn> burns;
 
     struct Segment {
         Cable cable{};
@@ -176,10 +236,15 @@ struct SceneView::Impl {
 
     Impl(Renderer& r, const std::filesystem::path& directory) : renderer(r) {
         for (const char* id : {"mat", "perfboard", "m0_loom", "BL-M0", "BL-DSP1", "resistor", "led", "oled",
-                               "header", "button", "jumper", "probe", "scope_case", "solder", "iron"}) {
+                               "header", "button", "jumper", "probe", "scope_case", "solder", "iron",
+                               "pot", "speaker", "echo_crystal", "synth_case", "pet_case", "pet_button",
+                               "piezo", "chrono_cell", "entangled_pin", "terminal_display", "keyboard",
+                               "terminal_case", "tft", "radio_case", "RF-TRX1", "rf_port", "BL-SOC1",
+                               "card_slot", "motherboard_tray"}) {
             auto model = wyrm::assets::loadGlb(directory / (std::string(id) + ".glb"));
             if (std::string_view(id) == "mat") smoke = vapor(r, model.primitives.at(0).mesh);
-            if (std::string_view(id) == "scope_case") caseMount = glm::inverse(anchor(model, "board_mount"));
+            if (std::string_view(id).ends_with("_case") || std::string_view(id).ends_with("_tray"))
+                caseMount[id] = glm::inverse(anchor(model, "board_mount"));
             if (std::string_view(id) == "jumper") cableOut = vec3(anchor(model, "cable_out")[3]);
             kit[id] = wyrm::assets::uploadModel(r, model).objects;
         }
@@ -192,6 +257,7 @@ struct SceneView::Impl {
         off = r.createMaterial({.baseColor = {.004f, .009f, .012f, 1}, .roughness = .28f});
         indicator = r.createMaterial({.baseColor = {1, .03f, .01f, 1}, .roughness = .22f,
                                       .emissive = {3.8f, .052f, .008f}});
+        flash = r.createMaterial({.emissive = {20, 8, 1.5f}});
         copper = r.createMaterial({.baseColor = {.94f, .32f, .08f, 1}, .metallic = .8f, .roughness = .3f});
         straight = r.createMesh(sweep({{}, {1, 0, 0}, {}, {}}, true));
         insulation = {r.createMaterial({.baseColor = {.97f, .115f, .015f, 1}, .roughness = .39f}),
@@ -228,94 +294,188 @@ struct SceneView::Impl {
         scene.objects.push_back({straight, copper, pose});
     }
 
-    void wire(Cable cable, std::size_t color) {
+    void wire(Cable cable, std::size_t color, const mat4& pose = mat4(1)) {
         if (glm::distance(cable.a, cable.b) < .001f) return;
         if (segments.size() == nextSegment) segments.emplace_back();
         auto& cached = segments[nextSegment++];
         if (!cached.mesh || cached.cable != cable)
             cached = {cable, renderer.createMesh(sweep(cable, false))};
-        scene.objects.push_back({cached.mesh, insulation[color % insulation.size()]});
+        scene.objects.push_back({cached.mesh, insulation[color % insulation.size()], pose});
     }
 
+    void plume(vec3 origin, float age, float size, float drift);
+    MaterialHandle display(const daemon::PartFrame& frame, bool scope);
+    void component(const ViewState& state, const sim::Part& part, bool preview);
     const wyrm::Scene& update(const ViewState& state);
 };
+
+void SceneView::Impl::plume(vec3 origin, float age, float size, float drift) {
+    const float height = (.045f + age * .08f) * size;
+    const auto face = mat4(glm::transpose(glm::mat3(scene.camera.view())));
+    auto& wisp = scene.objects.emplace_back(smoke);
+    wisp.transform = glm::rotate(face, glm::half_pi<float>(), {1, 0, 0});
+    const vec3 center = origin + vec3(face[1]) * (height * .5f + age * .045f * size)
+                      + vec3(face[0]) * drift * age;
+    wisp.transform[3] = glm::vec4(center, 1);
+    wisp.transform = glm::scale(wisp.transform, {.078f * (1 - age) * size, 1, height});
+}
+
+MaterialHandle SceneView::Impl::display(const daemon::PartFrame& frame, bool scope) {
+    auto& screen = screens[frame.id];
+    if (frame.panel) {
+        const auto& panel = *frame.panel;
+        if (!panel.frame_count) return off;
+        // A panel delta may have arrived while the board was hidden or off.
+        // Compare against the last upload, not just the last network packet.
+        if (!screen.material || screen.panelWidth != panel.width || screen.previous != panel.framebuffer) {
+            screen = {panel.framebuffer, panelMaterial(renderer, panel), false, panel.width};
+        }
+    } else if (frame.display) {
+        const auto& pixels = frame.display->framebuffer;
+        if (!screen.material || screen.scope != scope || !std::ranges::equal(screen.previous, pixels))
+            screen = {{pixels.begin(), pixels.end()}, displayMaterial(renderer, pixels, scope), scope};
+    } else return off;
+    return screen.material;
+}
+
+void SceneView::Impl::component(const ViewState& state, const sim::Part& part, bool preview) {
+    if (!kit.contains(part.kind)) return; // Host bridges have no physical package.
+    const auto& board = state.boards.at(part.board);
+    const auto pose = board.pose * worldPose(part.transform);
+    const auto live = state.parts.find(part.id);
+    const auto* frame = live == state.parts.end() ? nullptr : &live->second;
+    std::optional<vec3> smokeOrigin;
+    float burnAge = 1;
+    bool entangledGlow = false;
+    for (auto& draw : place(part.kind, pose)) {
+        if (preview) {
+            draw.material = glass;
+        } else if (draw.name == "display_0") {
+            const bool scope = substrate(state, part.board).shellAsset == "scope_case";
+            draw.material = board.powered && frame ? display(*frame, scope) : off;
+        } else if (frame && frame->keyboard && draw.name.starts_with("ctrl_btn_")) {
+            const auto* last = draw.name.data() + draw.name.size();
+            unsigned key = 0;
+            const auto parsed = std::from_chars(draw.name.data() + 9, last, key);
+            const auto& keys = frame->keyboard->keys;
+            if (parsed.ec == std::errc{} && parsed.ptr == last && key < keys.size() && keys[key])
+                draw.transform[3] -= pose[1] * .005f;
+        } else if (draw.name == "ctrl_btn_0" && frame && frame->button && frame->button->pressed) {
+            draw.transform[3] -= pose[1] * .014f;
+        } else if (draw.name == "ctrl_knob_0") {
+            const float v = frame && frame->knob ? frame->knob->position : part.normalizedValue;
+            draw.transform = glm::rotate(draw.transform, glm::radians((.5f - v) * 270.f), up);
+        } else if (draw.name == "led_0") {
+            // Fantasy parts carry their own emissive materials, unlike the red LED.
+            if (part.kind == "led") {
+                if (frame && frame->led && frame->led->fault == ComponentFault::Overcurrent) {
+                    draw.material = off;
+                    auto& burn = burns[part.id];
+                    if (frame->led->smoke_events > burn.events)
+                        burn = {frame->led->smoke_events, state.sampleIndex};
+                    if (burn.events && state.sampleIndex >= burn.start) {
+                        burnAge = float(state.sampleIndex - burn.start) / kSampleRateHz;
+                        const vec3 pos(draw.transform[3]);
+                        if (burnAge < .09f) {
+                            draw.material = flash;
+                            scene.lighting.pointLights.push_back({pos, {1, .39f, .08f}, 16, .18f, .115f});
+                        }
+                        if (burnAge < .99f) smokeOrigin = pos;
+                    }
+                } else if (board.powered && frame && frame->led && frame->led->lit) {
+                    draw.material = indicator;
+                    const float strength = 17.f * frame->led->brightness;
+                    scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {1, .045f, .01f},
+                                                          strength, .088f, .057f});
+                }
+            } else if (!board.powered) {
+                draw.material = off;
+            } else if (frame && frame->entangledPin) {
+                const float level = std::clamp(frame->entangledPin->voltage / 3.3f, 0.f, 1.f);
+                if (level < .05f) draw.material = off;
+                if (!entangledGlow && level > 0) {
+                    const float phase = glm::two_pi<float>() * (state.sampleIndex % kSampleRateHz) / kSampleRateHz;
+                    const float pulse = level * (5 + 2 * std::sin(phase * 2));
+                    scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {.25f, .6f, 1}, pulse, .11f, .065f});
+                    entangledGlow = true;
+                }
+            } else if (frame && frame->chrono) {
+                const float angle = -glm::two_pi<float>() * (frame->chrono->elapsed_seconds % 60) / 60;
+                draw.transform = glm::rotate(draw.transform, angle, up);
+            } else if (frame && frame->echoCrystal) {
+                const float level = std::abs(frame->echoCrystal->output_voltage - 1.65f);
+                scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {.16f, .45f, 1}, 1 + level, .14f, .09f});
+            }
+        }
+        draw.name = part.id + "/" + draw.name;
+    }
+    // Appending here, not inside the loop, keeps the transient span from place() valid.
+    if (smokeOrigin) {
+        plume(*smokeOrigin, burnAge, 1.85f, -.06f);
+        plume(*smokeOrigin, burnAge, 1.35f, .042f);
+    }
+}
 
 const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
     scene.camera = state.camera;
     scene.objects.clear();
     scene.debugLines.clear();
     scene.lighting.pointLights = {
-        {{.7f, .55f, -.72f}, {.67f, .77f, 1}, 1.1f, 2.1f},
+        {{.76f, .68f, -1.18f}, {.67f, .77f, 1}, 1.1f, 2.1f},
         {{-.45f, .76f, .88f}, {1, .75f, .58f}, .52f, 1.8f},
     };
     nextSegment = 0;
 
-    if (state.oled.empty() || !state.powered[kDsp1BoardIndex]) {
-        screen = off;
-    } else if (!screen || screen == off || !std::ranges::equal(previous, state.oled)) {
-        if (state.oled.size() != previous.size()) throw std::invalid_argument("expected 128x64 OLED");
-        screen = displayMaterial(renderer, state.oled);
-        std::ranges::copy(state.oled, previous.begin());
-    }
-
+    std::erase_if(screens, [&](const auto& screen) { return !state.parts.contains(screen.first); });
+    std::erase_if(burns, [&](const auto& entry) {
+        const auto part = state.parts.find(entry.first);
+        return part == state.parts.end() || !part->second.led || !part->second.led->fault;
+    });
     place("mat", glm::scale(mat4(1), vec3(10)));
-    for (const auto& board : state.boards) place("perfboard", board);
-    // These fixed TX/RX/GND links are internal to the generator, not patch cables.
-    place("m0_loom", state.boards[kM0BoardIndex]);
-    if (state.caseMode != CaseMode::Off) {
-        for (auto& draw : place("scope_case", state.boards[kDsp1BoardIndex] * caseMount))
-            if (state.caseMode == CaseMode::XRay) draw.material = draw.name == "shell" ? glass : smokedGlass;
-    }
-    auto component = [&](const ComponentPlacement& c, bool preview) {
-        auto pose = glm::translate(state.boards[c.board], grid(c.center.x, c.center.z));
-        pose = glm::rotate(pose, -c.quarterTurns * glm::half_pi<float>(), up);
-        for (auto& draw : place(c.kind, pose)) {
-            if (preview) {
-                draw.material = glass;
-            } else if (draw.name == "display_0") {
-                draw.material = screen;
-            } else if (draw.name == "ctrl_btn_0" && c.pressed) {
-                draw.transform[3] -= pose[1] * .014f;
-            } else if (draw.name == "led_0" && c.lit) {
-                draw.material = indicator;
-                scene.lighting.pointLights.push_back({vec3(draw.transform[3]), {1, .045f, .01f}, 5, .088f, .057f});
-            }
+    for (const auto& board : state.layout.boards) {
+        const auto& view = state.boards.at(board.id);
+        place(board.substrateAsset, view.pose);
+        if (view.caseMode == CaseMode::Off || board.shellAsset.empty()) continue;
+        const auto pose = view.pose * worldPose(board.shellTransform) * caseMount.at(board.shellAsset);
+        for (auto& draw : place(board.shellAsset, pose)) {
+            if (view.caseMode == CaseMode::XRay) draw.material = draw.name == "shell" ? glass : smokedGlass;
+            draw.name = board.id + "/" + draw.name;
         }
-    };
-    for (const auto& c : state.components) component(c, false);
-    if (state.previewComponent) component(*state.previewComponent, true);
+    }
+    for (const auto& c : state.layout.parts) component(state, c, false);
+    if (state.previewComponent) component(state, *state.previewComponent, true);
 
-    auto padPose = [&](Pad p, float y) {
-        return glm::translate(state.boards[p.board], grid(p.x, p.z, y));
+    auto padLocal = [&](const Pad& p, float y) {
+        const auto& board = substrate(state, p.board);
+        return worldUnits(sim::gridToBoardMeters(board, p.x, p.z)) + up * y;
+    };
+    auto padPose = [&](const Pad& p, float y) {
+        return glm::translate(state.boards.at(p.board).pose, padLocal(p, y));
     };
     constexpr float bottom = -.016f;
-    const auto underside = [&](Pad p) {
+    const auto underside = [&](const Pad& p) {
         return glm::rotate(padPose(p, bottom), glm::pi<float>(), vec3(1, 0, 0));
     };
-    for (Pad p : state.solder) {
+    std::set<std::tuple<std::string, int, int>> joints;
+    auto solder = [&](const Pad& p) {
+        if (!joints.emplace(p.board, p.x, p.z).second) return;
         auto pose = underside(p);
         if (p == state.hotPad) pose = glm::scale(pose, vec3(1 - .72f * std::pow(state.heat, 6.f)));
         place("solder", pose);
-    }
+    };
+    for (const auto& joint : state.layout.solderPads) solder(joint.pad);
     if (state.hotPad && state.heat > .01f) {
         const auto joint = underside(*state.hotPad);
         const vec3 center = vec3(joint[3] + joint[1] * .016f);
         scene.lighting.pointLights.push_back({center, {1, .26f, .04f}, 8 * state.heat, .085f, .035f});
-        const float age = 1 - state.heat;
-        const float height = .045f + age * .08f;
-        const auto face = mat4(glm::transpose(glm::mat3(scene.camera.view())));
-        auto& wisp = scene.objects.emplace_back(smoke);
-        wisp.transform = glm::rotate(face, glm::half_pi<float>(), {1, 0, 0});
-        wisp.transform[3] = glm::vec4(center + vec3(face[1]) * (height * .5f + age * .045f), 1);
-        wisp.transform = glm::scale(wisp.transform, {.078f * state.heat, 1, height});
+        plume(center, 1 - state.heat, 1, 0);
     }
-    for (const auto& link : state.traces)
-        trace(padPose(link.from, bottom)[3], padPose(link.to, bottom)[3]);
-
-    auto wireEnd = [&](Pad p, std::size_t i) -> vec3 {
-        const bool header = std::ranges::any_of(state.components, [&](const ComponentPlacement& c) {
-            return c.board == p.board && c.kind == "header" && p.z == c.center.z &&
-                   std::abs(p.x - c.center.x) <= 1;
+    auto wireEnd = [&](const Pad& p, std::size_t i) -> vec3 {
+        const auto local = padLocal(p, 0);
+        const bool header = std::ranges::any_of(state.layout.parts, [&](const sim::Part& c) {
+            if (c.board != p.board || c.kind != "header") return false;
+            const vec3 relative = glm::inverse(worldPose(c.transform)) * glm::vec4(local, 1);
+            return std::abs(relative.z) < .001f && std::abs(relative.x) < .026f;
         });
         if (!header) return padPose(p, 0)[3];
         const auto plug = padPose(p, .094f);
@@ -323,29 +483,54 @@ const wyrm::Scene& SceneView::Impl::update(const ViewState& state) {
             if (draw.name == "sleeve") draw.material = insulation[i % insulation.size()];
         return glm::translate(plug, cableOut)[3];
     };
-    for (std::size_t i = 0; i < state.wires.size(); ++i) {
-        const auto from = state.wires[i].from, to = state.wires[i].to;
-        wire({wireEnd(from, i), wireEnd(to, i), state.boards[from.board][1], state.boards[to.board][1],
-              float(i % 3) - 1}, i);
+    std::size_t patch = 0, internal = 0;
+    for (const auto& link : state.layout.connections) {
+        if (!link.a.pad || !link.b.pad) continue;
+        const auto& from = *link.a.pad;
+        const auto& to = *link.b.pad;
+        if (link.kind == ConnectionKind::Solder) {
+            solder(from);
+            solder(to);
+            trace(padPose(from, bottom)[3], padPose(to, bottom)[3]);
+        } else if (from.board == to.board && !substrate(state, from.board).shellAsset.empty()) {
+            wire({padLocal(from, bottom), padLocal(to, bottom), {}, {}, float(internal % 3) - 1, true},
+                 internal, state.boards.at(from.board).pose);
+            ++internal;
+        } else {
+            Cable cable{wireEnd(from, patch), wireEnd(to, patch), state.boards.at(from.board).pose[1],
+                        state.boards.at(to.board).pose[1], float(patch % 3) - 1};
+            // Route outward from the header edge rather than through the glass.
+            if (from.z == 0 && to.z == 0) {
+                cable.bowDirection = {0, 0, -.57f};
+            } else {
+                const vec3 span = glm::abs(cable.b - cable.a);
+                const auto& front = cable.a.z > cable.b.z ? from : to;
+                const vec3 side{std::copysign(1.19f, padLocal(front, 0).x), 0, 0};
+                cable.bowDirection = glm::mix(cable.bowDirection, side,
+                                              glm::smoothstep(.02f, .2f, span.z - span.x));
+            }
+            wire(cable, patch);
+            ++patch;
+        }
     }
     if (state.start && state.cursor) {
         const Pad p = *state.start;
         if (state.tool == Tool::Iron)
             trace(padPose(p, bottom)[3], *state.cursor);
         else
-            wire({wireEnd(p, 0), *state.cursor, state.boards[p.board][1], up}, 0);
+            wire({wireEnd(p, 0), *state.cursor, state.boards.at(p.board).pose[1], up}, 0);
     }
     segments.resize(nextSegment);
 
-    auto surface = [&](Pad p) {
-        return state.underside[p.board] ? underside(p) : padPose(p, 0);
+    auto surface = [&](const Pad& p) {
+        return state.boards.at(p.board).underside ? underside(p) : padPose(p, 0);
     };
     if (state.probe) place("probe", surface(*state.probe));
     if (state.hover && state.tool != Tool::Hand) {
         const Pad p = *state.hover;
         const auto pose = surface(p);
         const auto tip = glm::rotate(pose, -.94f, glm::normalize(vec3(-.5f, 0, 1)));
-        if (state.tool == Tool::Iron && state.underside[p.board]) {
+        if (state.tool == Tool::Iron && state.boards.at(p.board).underside) {
             place("iron", tip);
             scene.lighting.pointLights.push_back(
                 {vec3(pose[3] + pose[1] * .019f), {1, .3f, .04f}, .85f, .055f, .019f});

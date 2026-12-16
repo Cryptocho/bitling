@@ -1,4 +1,4 @@
-#include "workbench/circuit.hpp"
+#include "workbench/session.hpp"
 #include "workbench/scene.hpp"
 #include "workbench/workbench.hpp"
 
@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -21,6 +22,8 @@
 namespace {
 
 using namespace bitling::workbench;
+namespace sim = bitling::sim;
+namespace daemon = bitling::daemon;
 using wyrm::graphics::Pixel;
 namespace fs = std::filesystem;
 
@@ -28,9 +31,8 @@ void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-void checkKit(const fs::path& dir, Circuit& circuit) {
-    const auto assembly = makeDefaultComponents();
-    std::set<std::tuple<unsigned, int, int>> holes;
+void checkKit(const fs::path& dir, const sim::Layout& layout) {
+    std::set<std::tuple<std::string, int, int>> holes;
     for (const auto& entry : fs::directory_iterator(dir)) {
         const auto path = entry.path();
         if (path.extension() != ".glb") continue;
@@ -47,9 +49,22 @@ void checkKit(const fs::path& dir, Circuit& circuit) {
                 require(anchors.contains(name), id + ": missing " + name);
         }
         if (id == "led") require(anchors.contains("led_0"), "missing LED lens");
-        if (id == "oled") require(anchors.contains("display_0"), "missing OLED face");
-        if (id == "button") require(anchors.contains("ctrl_btn_0"), "missing button cap");
-        if (id == "m0_loom") {
+        if (id == "oled" || id == "terminal_display" || id == "tft")
+            require(anchors.contains("display_0"), id + ": missing display face");
+        if (id == "button" || id == "pet_button") require(anchors.contains("ctrl_btn_0"), "missing button cap");
+        if (id == "pot") require(anchors.contains("ctrl_knob_0"), "missing knob");
+        if (id == "pet_case" || id == "synth_case") {
+            for (const char* name : {"board_mount", "cutout_ctrl_0", "cutout_ctrl_1", "cutout_ctrl_2",
+                                     "cutout_sound_0"})
+                require(anchors.contains(name), id + ": missing " + name);
+        }
+        if (id == "keyboard") {
+            for (int key = 0; key < 40; ++key)
+                require(anchors.contains("ctrl_btn_" + std::to_string(key)), "missing key " + std::to_string(key));
+        }
+        if (id == "terminal_case" || id == "radio_case" || id == "motherboard_tray")
+            require(anchors.contains("board_mount"), id + ": missing mount");
+        if (id == "m0_loom" && std::ranges::find(layout.parts, id, &sim::Part::kind) != layout.parts.end()) {
             // A permanent harness terminates on existing leads, not on six new holes.
             constexpr std::array signals{bitling::Pin::Uart0Tx, bitling::Pin::Uart0Rx, bitling::Pin::Gnd};
             for (int i = 0; i < 6; ++i) {
@@ -58,9 +73,9 @@ void checkKit(const fs::path& dir, Circuit& circuit) {
                 const float z = xyz.at(2).get<float>() / .0254f + 6.5f;
                 const int col = i < 3 ? 7 - i : 16 + (i - 3);
                 const int row = i < 3 ? 3 : 10;
-                const auto contact = circuit.pinAt({kM0BoardIndex, col, row});
+                const auto contact = std::ranges::find(layout.padBindings, Pad{"m0", col, row}, &sim::PadBinding::pad);
                 require(std::abs(x - col) < .001f && std::abs(z - row) < .001f &&
-                            contact && contact->pin == signals[i % 3],
+                            contact != layout.padBindings.end() && contact->pin.pin == signals[i % 3],
                         "m0_loom: misplaced or miswired pin_" + std::to_string(i));
             }
         }
@@ -80,26 +95,104 @@ void checkKit(const fs::path& dir, Circuit& circuit) {
             require(glm::distance(center, declared) < 1e-5f, label + ": anchor offset/scale mismatch");
             if (name.starts_with("display_") || name.starts_with("led_") || name.starts_with("ctrl_"))
                 require(!it->primitives.empty(), label + ": missing drawable");
-            if (!name.starts_with("pin_")) continue;
-            for (const auto& component : assembly) {
+            if (!name.starts_with("pin_") || id == "m0_loom") continue;
+            for (const auto& component : layout.parts) {
                 if (component.kind != id) continue;
-                const auto rotation = glm::rotate(glm::mat4(1), -component.quarterTurns * glm::half_pi<float>(),
-                                                  glm::vec3(0, 1, 0));
-                const auto offset = rotation * glm::vec4(center, 0) / .0254f;
-                const float x = component.center.x + offset.x;
-                const float z = component.center.z + offset.z;
+                const auto board = std::ranges::find(layout.boards, component.board, &sim::Board::id);
+                require(board != layout.boards.end(), component.id + ": missing board");
+                const auto offset = worldPose(component.transform) * glm::vec4(center, 1);
+                const float x = (board->gridWidth - 1) * .5f + offset.x / (10 * board->pitchMeters);
+                const float z = (board->gridHeight - 1) * .5f + offset.z / (10 * board->pitchMeters);
                 const int col = std::lround(x), row = std::lround(z);
                 const auto pad = component.id + "/" + name;
                 require(std::abs(x - col) < .001f && std::abs(z - row) < .001f, pad + ": off-grid");
-                require(col >= 0 && col < 20 && row >= 0 && row < 14, pad + ": outside board");
+                require(col >= 0 && col < board->gridWidth && row >= 0 && row < board->gridHeight,
+                        pad + ": outside board");
                 require(holes.emplace(component.board, col, row).second, pad + ": occupied hole");
             }
         }
     }
 }
 
-void checkReadback(ViewState state, const fs::path& output) {
-    constexpr wyrm::core::Extent2D extent{1600, 900};
+constexpr wyrm::core::Extent2D extent{1600, 900};
+
+const auto& draw(const wyrm::Scene& scene, const std::string& name) {
+    const auto it = std::ranges::find(scene.objects, name, &wyrm::render3d::SceneObject::name);
+    require(it != scene.objects.end(), "missing draw " + name);
+    return *it;
+}
+
+Pixel projected(std::span<const Pixel> rgba, glm::vec4 clip) {
+    const int u = int((clip.x / clip.w + 1) * extent.width * .5f);
+    const int v = int((clip.y / clip.w + 1) * extent.height * .5f);
+    require(u >= 0 && u < int(extent.width) && v >= 0 && v < int(extent.height), "display cropped");
+    return rgba[v * extent.width + u];
+}
+
+// Sampling the actual projected guest cells catches stale, mirrored or swapped screens.
+void checkDisplay(const wyrm::Scene& scene, const ViewState& state, const std::vector<Pixel>& rgba,
+                  const std::string& id, bool allowIdle = false) {
+    const auto& frame = state.parts.at(id).display;
+    require(frame && frame->frame_count > 0, id + ": guest never updated its display");
+    const auto clip = scene.camera.projection(float(extent.width) / extent.height) *
+                      scene.camera.view() * draw(scene, id + "/display_0").transform;
+    unsigned expected = 0, matching = 0;
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 128; ++x) {
+            if (!(frame->framebuffer[(y / 8) * 128 + x] & (1u << (y % 8)))) continue;
+            ++expected;
+            const auto p = clip * glm::vec4((x - 63.5f) * .42f / 128, 0, (y - 31.5f) * .21f / 64, 1);
+            const auto pixel = projected(rgba, p);
+            if (pixel.g > 135 && pixel.b > 110 && pixel.g > pixel.r + 35) ++matching;
+        }
+    }
+    std::cout << id << ": bits=" << matching << '/' << expected << '\n';
+    require(expected > 128 || (allowIdle && expected == 128), id + ": missing guest picture or UART trace");
+    require(matching * 10 > expected * 8, id + ": projected display does not match guest bits");
+}
+
+// Sample the panel normal to its *authored* glass. Both firmware palettes have
+// bright green glyphs, some with and some without blue. Check both channels:
+// byte-swapped 565 can still be legible, as can the wrong display orientation.
+void checkPanel(wyrm::graphics::Device& device, wyrm::render3d::Renderer& renderer, SceneView& view,
+                ViewState& state, const std::string& id, float width, float height) {
+    const auto& frame = state.parts.at(id).panel;
+    require(frame && frame->frame_count && frame->framebuffer.size() == 2u * frame->width * frame->height,
+            id + ": missing RGB565 guest bytes");
+    const auto glass = draw(view.update(state), id + "/display_0").transform;
+    const auto before = state.camera;
+    auto& camera = state.camera;
+    camera.target = glm::vec3(glass[3]);
+    camera.position = camera.target + glm::vec3(glass[1]) * (height * 2.1f);
+    camera.up = -glm::vec3(glass[2]);
+    const glm::mat4 clip = camera.projection(float(extent.width) / extent.height) * camera.view() * glass;
+    renderer.renderFrame(view.update(state));
+    const auto rgba = device.pixels();
+    unsigned expected = 0, matching = 0, background = 0, dark = 0;
+    for (unsigned y = 0; y < frame->height; ++y) {
+        for (unsigned x = 0; x < frame->width; ++x) {
+            const auto i = (y * frame->width + x) * 2;
+            const int rgb = frame->framebuffer[i] * 256 + frame->framebuffer[i + 1];
+            const auto p = clip * glm::vec4(((x + .5f) / frame->width - .5f) * width, 0,
+                                             ((y + .5f) / frame->height - .5f) * height, 1);
+            const auto pixel = projected(rgba, p);
+            const int green = (rgb >> 5) & 63;
+            if (green >= 55) {
+                ++expected;
+                if (pixel.g > 140 && (pixel.b > 135) == ((rgb & 31) > 16)) ++matching;
+            } else if (green < 12) {
+                ++background;
+                if (pixel.g < 100) ++dark;
+            }
+        }
+    }
+    std::cout << id << ": RGB565=" << matching << '/' << expected << '\n';
+    require(expected > 100 && matching * 5 > expected * 4 && dark * 10 > background * 9,
+            id + ": wrong panel orientation, colors or contrast");
+    camera = before;
+}
+
+void checkReadback(Session& session, ViewState state, const fs::path& output, bool living) {
     wyrm::graphics::Device device({.extent = extent, .enableValidation = true, .enableValidationSync = true});
     wyrm::render3d::Renderer renderer(device);
     SceneView view(renderer, BITLING_COMPONENT_DIR);
@@ -114,49 +207,39 @@ void checkReadback(ViewState state, const fs::path& output) {
     const auto assembled = capture(scene);
     if (!output.empty()) device.savePng(output);
 
-    // Sample the projected center of each *guest* pixel. A mirrored, upside-down
-    // or stale framebuffer would also produce thousands of bright cyan pixels.
-    const auto& objects = scene.objects;
-    const auto face = std::ranges::find(objects, "display_0", &wyrm::render3d::SceneObject::name);
-    require(face != objects.end() && state.oled.size() == 1024, "missing active 128x64 OLED");
-    const auto clip = state.camera.projection(float(extent.width) / extent.height) *
-                      state.camera.view() * face->transform;
-    unsigned expected = 0, matching = 0;
-    for (int y = 0; y < 64; ++y) {
-        for (int x = 0; x < 128; ++x) {
-            if (!(state.oled[(y / 8) * 128 + x] & (1u << (y % 8)))) continue;
-            ++expected;
-            const auto p = clip * glm::vec4((x - 63.5f) * .42f / 128, 0, (y - 31.5f) * .21f / 64, 1);
-            const auto u = int((p.x / p.w + 1) * extent.width * .5f);
-            const auto v = int((p.y / p.w + 1) * extent.height * .5f);
-            require(u >= 0 && u < int(extent.width) && v >= 0 && v < int(extent.height), "OLED cropped");
-            const auto pixel = assembled[v * extent.width + u];
-            if (pixel.b > 150 && pixel.g > 130 && pixel.b > pixel.r + 45) ++matching;
-        }
-    }
-    require(expected > 128, "guest OLED has no UART transitions");
-    require(matching * 10 > expected * 8, "projected trace does not match guest bits");
+    checkDisplay(scene, state, assembled, "oled-dsp1");
+    checkDisplay(scene, state, assembled, "oled-pet");
+    const auto petScreen = draw(scene, "oled-pet/display_0").material;
+    const auto scopeScreen = draw(scene, "oled-dsp1/display_0").material;
+    const auto knob = draw(scene, "pot-pitch/ctrl_knob_0").transform;
+    const auto button = draw(scene, "button-play/ctrl_btn_0").transform;
+    const auto synthShell = draw(scene, "synth/shell");
+    const auto petShell = draw(scene, "pet/shell");
+    // Even a visible pixel buffer can sit too far below a misaligned shell.
+    // The Blender control anchors mark the physical top of each moving part.
+    require((glm::inverse(synthShell.transform) * knob[3]).y > .11f, "knob buried inside synth");
+    require((glm::inverse(petShell.transform) * button[3]).y > .11f, "button buried inside pet");
 
     // Subtract an unlit frame: neither blue insulation nor red plastic is evidence
     // that an emissive draw actually reached the offscreen target.
     auto dark = state;
-    dark.oled = {};
-    for (auto& part : dark.components) part.lit = false;
+    dark.boards.at("dsp1").powered = false;
     const auto unlit = capture(view.update(dark));
     unsigned cyan = 0, red = 0;
     for (std::size_t i = 0; i < assembled.size(); ++i) {
         const auto a = assembled[i], b = unlit[i];
         if (a.b > 175 && a.g > 155 && a.b > b.b + 90 && a.g > b.g + 90) ++cyan;
-        // Count the enclosed RUN lamp, not the generator's heartbeat on the left.
-        if (i % extent.width > extent.width / 2 && a.r > 195 && a.r > a.g + 80 && a.r > b.r + 20)
-            ++red;
+        if (a.r > 195 && a.r > a.g + 80 && a.r > b.r + 20) ++red;
     }
     require(cyan > 300, "no illuminated guest trace in the assembled case");
     require(red > 60, "LED did not brighten in the assembled case");
 
-    state.caseMode = CaseMode::XRay;
-    const auto translucent = capture(view.update(state));
-    state.caseMode = CaseMode::Off;
+    state.boards.at("dsp1").caseMode = CaseMode::XRay;
+    const auto& xray = view.update(state);
+    require(draw(xray, "synth/shell").material == synthShell.material &&
+            draw(xray, "pet/shell").material == petShell.material, "case switch affected another board");
+    const auto translucent = capture(xray);
+    state.boards.at("dsp1").caseMode = CaseMode::Off;
     const auto bare = capture(view.update(state));
     unsigned shell = 0;
     for (std::size_t i = 0; i < assembled.size(); ++i) {
@@ -164,22 +247,111 @@ void checkReadback(ViewState state, const fs::path& output) {
         if (assembled[i].r > translucent[i].r + 40 && translucent[i].b > bare[i].b + 10) ++shell;
     }
     require(shell > 2000, "opaque, X-ray and bare states did not reveal distinct surfaces");
-    std::cout << "RGBA " << extent.width << 'x' << extent.height << ": bits=" << matching << '/'
-              << expected << " trace=" << cyan
+    std::cout << "RGBA " << extent.width << 'x' << extent.height << ": trace=" << cyan
               << " LED=" << red << " translucent=" << shell << '\n';
+
+    if (living) {
+        checkPanel(device, renderer, view, state, "terminal-display", .352f, .264f);
+        checkPanel(device, renderer, view, state, "radio-tft", .216f, .1728f);
+        const auto& keyboard = view.update(state);
+        const auto radioScreen = draw(keyboard, "radio-tft/display_0").material;
+        const auto terminalScreen = draw(keyboard, "terminal-display/display_0").material;
+        const auto tuning = draw(keyboard, "pot-radio-tune/ctrl_knob_0").transform;
+        const auto volume = draw(keyboard, "pot-radio-volume/ctrl_knob_0").transform;
+        std::array<float, 40> tops{};
+        const auto keyName = [](unsigned i) { return "keyboard-terminal/ctrl_btn_" + std::to_string(i); };
+        for (unsigned i = 0; i < tops.size(); ++i) tops[i] = draw(keyboard, keyName(i)).transform[3].y;
+        require(session.apply(daemon::SetKnob{"pot-radio-tune", .8f}).applied, "tuning rejected");
+        for (unsigned i : {0u, 24u, 39u})
+            require(session.apply(daemon::SetKey{"keyboard-terminal", i / 10, i % 10, true}).applied,
+                    "key edit rejected");
+        syncViewState(session.poll(), state);
+        const auto& held = view.update(state);
+        require(draw(held, "radio-tft/display_0").material == radioScreen &&
+                draw(held, "terminal-display/display_0").material == terminalScreen, "unchanged panel reuploaded");
+        require(draw(held, "pot-radio-tune/ctrl_knob_0").transform[0] != tuning[0] &&
+                draw(held, "pot-radio-volume/ctrl_knob_0").transform == volume, "wrong radio knob moved");
+        for (unsigned i = 0; i < tops.size(); ++i) {
+            const float travel = (i == 0 || i == 24 || i == 39) ? .005f : 0;
+            require(std::abs(draw(held, keyName(i)).transform[3].y - tops[i] + travel) < .0001f,
+                    "wrong keyboard travel: " + keyName(i));
+        }
+        capture(held);
+    }
+
+    require(session.apply(daemon::SetKnob{"pot-pitch", .75f}).applied, "knob edit rejected");
+    require(session.apply(daemon::SetButton{"button-play", true}).applied, "pet input rejected");
+    syncViewState(session.poll(), state);
+    const auto& active = view.update(state);
+    const auto turned = draw(active, "pot-pitch/ctrl_knob_0").transform;
+    const auto quarterTravel = glm::rotate(knob, glm::radians(-67.5f), {0, 1, 0});
+    require(glm::distance(turned[0], quarterTravel[0]) < .0001f && turned[3] == knob[3],
+            "knob did not rotate about its spindle");
+    const auto pressed = draw(active, "button-play/ctrl_btn_0").transform;
+    require(std::abs(glm::distance(pressed[3], button[3]) - .014f) < .0001f, "pet cap did not depress");
+    require(draw(active, "oled-pet/display_0").material == petScreen &&
+            draw(active, "oled-dsp1/display_0").material == scopeScreen, "unchanged OLED reuploaded");
+    require(state.boards.at("dsp1").caseMode == CaseMode::Off, "layout refresh reset case mode");
+    const auto oldTrace = state.parts.at("oled-dsp1").display->framebuffer;
+    session.advance(90, {.elapsedSeconds = 13, .unixEpochSeconds = 1'700'000'001});
+    syncViewState(session.poll(), state);
+    const auto& next = view.update(state);
+    const bool changed = oldTrace != state.parts.at("oled-dsp1").display->framebuffer;
+    require((living || changed) && changed == (draw(next, "oled-dsp1/display_0").material != scopeScreen),
+            "scope texture did not track guest changes");
+    const auto updated = capture(next);
+    checkDisplay(next, state, updated, "oled-pet");
+    // The motherboard goes idle after a reply, unlike the continuous M0 sender.
+    checkDisplay(next, state, updated, "oled-dsp1", living);
+    if (living) checkPanel(device, renderer, view, state, "radio-tft", .216f, .1728f);
+
+    const auto pet = std::ranges::find(state.layout.boards, "pet", &sim::Board::id);
+    require(pet != state.layout.boards.end(), "pet board missing");
+    auto flip = pet->transform;
+    flip.positionMeters.y = .027f;
+    flip.rotationRadians.x += glm::pi<float>();
+    state.boards.at("pet").caseMode = CaseMode::Off;
+    require(session.apply(daemon::MoveBoard{"pet", flip}).applied, "board flip rejected");
+    syncViewState(session.poll(), state);
+    require(state.boards.at("pet").underside, "board flip lost on frame refresh");
+    const auto& underside = view.update(state);
+    require(draw(underside, "oled-pet/display_0").transform[1].y < 0 &&
+            draw(underside, "oled-dsp1/display_0").transform[1].y > 0, "wrong display flipped");
+    capture(underside);
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 3 || argc == 4, "expected uart.elf scope.elf [capture.png]");
-    Circuit circuit{loadFirmwareImage(argv[1]), loadFirmwareImage(argv[2])};
-    checkKit(BITLING_COMPONENT_DIR, circuit);
-    // 300 ms: after several screen refreshes and inside the first LED high interval.
-    circuit.step(450);
-    auto state = makeDefaultViewState();
-    syncViewState(circuit, state);
-    checkReadback(state, argc == 4 ? argv[3] : "");
+    require(argc >= 5 && argc <= 8, "expected four or six board firmware paths [capture.png]");
+    const bool living = argc >= 7;
+    EmbeddedConfig config;
+    if (living) {
+        config.presets = {sim::Preset::LivingDesk};
+        config.firmwareByBoard = {{"dsp1", argv[1]}, {"synth", argv[2]}, {"pet", argv[3]},
+                                  {"terminal", argv[4]}, {"radio", argv[5]}, {"motherboard", argv[6]}};
+    } else {
+        config.firmwareByBoard = {{"m0", argv[1]}, {"dsp1", argv[2]}, {"synth", argv[3]}, {"pet", argv[4]}};
+    }
+    auto session = Session::embedded(std::move(config));
+    constexpr TimeInput time{.elapsedSeconds = 12, .unixEpochSeconds = 1'700'000'000};
+    session.advance(450, time);
+    if (living) {
+        // Type HELP at five keys/s. Capture the shell reply on UART0 while the
+        // terminal, radio, pet and scope are all showing their own guest frames.
+        for (unsigned key : {25u, 12u, 28u, 19u, 39u}) {
+            daemon::SetKey edit{"keyboard-terminal", key / 10, key % 10, true};
+            require(session.apply(edit).applied, "key press rejected");
+            session.advance(key == 39 ? 80 : 225, time);
+            edit.pressed = false;
+            require(session.apply(edit).applied, "key release rejected");
+            if (key != 39) session.advance(75, time);
+        }
+    }
+    auto state = makeDefaultViewState(float(extent.width) / extent.height, living);
+    syncViewState(session.poll(), state);
+    checkKit(BITLING_COMPONENT_DIR, state.layout);
+    checkReadback(session, state, argc % 2 == 0 ? argv[argc - 1] : "", living);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "workbench: " << error.what() << '\n';

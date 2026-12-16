@@ -1,0 +1,27 @@
+{
+  "id": "terminal_case",
+  "mesh": "terminal_case.glb",
+  "pins": [],
+  "anchors": {
+    "cutout_display_0": [
+      -0.0254,
+      0.195,
+      -0.1016
+    ],
+    "cutout_ctrl_0": [
+      0,
+      0.11,
+      0.1143
+    ],
+    "cutout_port_0": [
+      0.2159,
+      0.11,
+      -0.1651
+    ],
+    "board_mount": [
+      0,
+      0,
+      0
+    ]
+  }
+}
