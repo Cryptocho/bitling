@@ -142,15 +142,6 @@ struct DelayedValue {
     float voltage = 0.0F;
 };
 
-struct DelayedWire {
-    PinRef a;
-    PinRef b;
-    ConnectionKind kind = ConnectionKind::Wire;
-    bool interboard = false;
-    std::array<DelayedValue, kSamplesPerQuantum> aToB{};
-    std::array<DelayedValue, kSamplesPerQuantum> bToA{};
-};
-
 struct GpioEvent {
     std::size_t sample = 0;
     std::uint32_t direction = 0;
@@ -199,8 +190,10 @@ struct Board {
 
     std::uint32_t gpioDirection = 0;
     std::uint32_t gpioOutput = 0;
-    std::uint32_t gpioDirectionAtStart = 0;
-    std::uint32_t gpioOutputAtStart = 0;
+    std::uint32_t gpioInput = 0;
+    GpioEvent sampleGpio;
+    std::size_t gpioCursor = 0;
+    std::size_t uartCursor = 0;
     std::vector<GpioEvent> gpioEvents;
     std::uint32_t uartBaudRegister = 0;
     std::vector<UartEvent> uartEvents;
@@ -216,6 +209,18 @@ struct Board {
 
     std::uint64_t runCycleBase = 0;
     std::uint32_t runBudget = 0;
+
+    struct Terminal {
+        std::size_t group;
+        PinSnapshot* snapshot;
+    };
+    std::array<Terminal, static_cast<unsigned>(Pin::Vcc) + 1> terminals{};
+    std::size_t group(Pin pin, unsigned channel = 0) const {
+        return terminals[static_cast<unsigned>(pin) + channel].group;
+    }
+    const PinSnapshot& snapshot(Pin pin) const {
+        return *terminals[static_cast<unsigned>(pin)].snapshot;
+    }
 };
 
 struct Resistor {
@@ -279,65 +284,84 @@ struct Branch {
 };
 
 struct DiodeBranch {
-    std::string id;
+    Led* led;
     std::size_t anode = 0;
     std::size_t cathode = 0;
+    bool active = false;
+    float current = 0.0F;
+};
+
+struct Drivers {
+    double sum = 0.0;
+    unsigned count = 0;
+    float minimum = kSupplyVoltage;
+    float maximum = 0.0F;
+
+    void add(float voltage) {
+        voltage = clampVoltage(voltage);
+        sum += voltage;
+        ++count;
+        minimum = std::min(minimum, voltage);
+        maximum = std::max(maximum, voltage);
+    }
+};
+
+struct Group {
+    std::uint32_t seed = 2166136261U;
+    double pullConductance = 0.0;
+    double pullRhs = 0.0;
+    PinSnapshot result;
+    double fixedVoltage = 0.0;
+    bool fixed = false;
+    bool reached = false;
+    std::size_t row = 0;
+
+    double noise(std::uint32_t phase) const {
+        const int offset = static_cast<int>((seed + phase) % 9U) - 4;
+        return static_cast<double>(kLogicThreshold) + offset * 0.01;
+    }
+};
+
+struct PinBinding {
+    std::size_t group;
+    PinSnapshot* snapshot;
+    SampleHistory* history;
+};
+
+struct DelayedLink {
+    Connection* connection;
+    std::size_t a;
+    std::size_t b;
+    DelayedValue localA;
+    DelayedValue localB;
 };
 
 struct Topology {
     std::map<PinRef, std::size_t, PinRefLess> groupOf;
     std::vector<std::vector<PinRef>> members;
+    std::vector<Group> groups;
+    std::vector<PinBinding> pins;
+    std::vector<std::pair<Board*, Pin>> boardPins;
+    std::vector<DelayedLink> links;
     std::vector<Branch> resistors;
     std::vector<DiodeBranch> diodes;
-};
 
-std::vector<bool> stronglyPoweredGroups(
-    const Topology& topology,
-    const std::map<PinRef, std::vector<float>, PinRefLess>& drivers,
-    const std::vector<float>& diodeCurrents) {
-    std::vector<std::vector<std::size_t>> adjacency(topology.members.size());
-    const auto addEdge = [&adjacency](std::size_t a, std::size_t b) {
-        if (a == b) {
-            return;
-        }
-        adjacency[a].push_back(b);
-        adjacency[b].push_back(a);
+    // Only groups incident on a resistor or diode enter the DC system.
+    struct Edge {
+        std::size_t other;
+        const DiodeBranch* diode;
     };
-    for (const Branch& resistor : topology.resistors) {
-        addEdge(resistor.a, resistor.b);
-    }
-    const std::size_t diodeCount =
-        std::min(topology.diodes.size(), diodeCurrents.size());
-    for (std::size_t i = 0; i < diodeCount; ++i) {
-        if (diodeCurrents[i] > 0.0F) {
-            addEdge(topology.diodes[i].anode, topology.diodes[i].cathode);
-        }
-    }
+    std::vector<std::vector<Edge>> edges;
+    std::vector<std::size_t> analog;
+    std::vector<std::size_t> pending;
+    std::vector<double> matrix;
+    std::vector<double> rhs;
+    std::vector<Drivers> networkDrivers;
 
-    std::vector<bool> reached(topology.members.size(), false);
-    std::deque<std::size_t> pending;
-    for (const auto& [pin, values] : drivers) {
-        if (values.empty()) {
-            continue;
-        }
-        const auto group = topology.groupOf.find(pin);
-        if (group != topology.groupOf.end() && !reached[group->second]) {
-            reached[group->second] = true;
-            pending.push_back(group->second);
-        }
-    }
-    while (!pending.empty()) {
-        const std::size_t group = pending.front();
-        pending.pop_front();
-        for (const std::size_t adjacent : adjacency[group]) {
-            if (!reached[adjacent]) {
-                reached[adjacent] = true;
-                pending.push_back(adjacent);
-            }
-        }
-    }
-    return reached;
-}
+    void propagateSources(bool strongOnly);
+    void solveVoltages(std::uint32_t phase);
+    bool resolveSample(const std::vector<Drivers>& drivers, std::uint32_t phase);
+};
 
 } // namespace
 
@@ -352,12 +376,12 @@ struct Desk::Impl final : Mmio {
     std::map<PinRef, Pull, PinRefLess> pulls;
     std::map<PinRef, SampleHistory, PinRefLess> histories;
     std::map<PinRef, PinSnapshot, PinRefLess> currentPins;
-    std::map<std::string, std::array<SampleHistory, 4>, std::less<>> adcHistories;
-    std::map<PinRef, NetFault, PinRefLess> latchedPinFaults;
+    std::vector<PinSnapshot*> latchedPinFaults;
     std::vector<DiagnosticEvent> diagnosticEvents;
     std::uint64_t elapsedSamples = 0;
     Board* activeBoard = nullptr;
     Topology topology;
+    std::vector<Drivers> localDrivers;
     bool topologyDirty = true;
 
     bool read(std::uint32_t addr, std::uint32_t& value) override;
@@ -372,23 +396,15 @@ struct Desk::Impl final : Mmio {
     std::size_t eventSample(const Board& board) const;
     void buildTopology();
     void ensureTopology();
-    std::vector<float> solveVoltages(
-        const std::vector<std::vector<float>>& strongDrivers,
-        const std::vector<std::vector<std::pair<float, float>>>& weakDrivers,
-        const std::vector<bool>& activeDiodes,
-        const std::vector<bool>& conflict,
-        std::vector<bool>& floating) const;
-    std::vector<float> resolveSample(
-        const std::map<PinRef, std::vector<float>, PinRefLess>& drivers,
-        std::map<PinRef, PinSnapshot, PinRefLess>& resolved,
-        std::vector<float>& diodeCurrents);
+    void driveSample(Board& board, std::size_t sample);
+    bool resolveNetwork(std::size_t sample);
     void runQuantum();
     void runUartSample(Board& board, std::size_t sample,
                        std::size_t& eventCursor, float& txVoltage);
     void sampleUartRx(Board& board, float rxVoltage);
     void commitSpiBursts();
     bool spiWired(const Board& board, const Oled& oled) const;
-    void tripLedFaults(const std::vector<float>& diodeCurrents);
+    void tripLedFaults();
     void latchElectricalFaults();
     void resetBoard(Board& board);
     std::uint32_t readInputs(const Board& board) const;
@@ -504,8 +520,6 @@ void Desk::Impl::ensureHistory(const PinRef& pin) {
 void Desk::Impl::clearHardware(Board& board) {
     board.gpioDirection = 0;
     board.gpioOutput = 0;
-    board.gpioDirectionAtStart = 0;
-    board.gpioOutputAtStart = 0;
     board.gpioEvents.clear();
     board.uartBaudRegister = 0;
     board.uartEvents.clear();
@@ -576,18 +590,47 @@ void Desk::Impl::buildTopology() {
 
     std::map<std::size_t, std::size_t> groupForRoot;
     Topology next;
+    // Every edit invalidates this compiled view before the next sample.
+    // The owning maps keep histories and snapshots stable across rebuilds.
     for (const PinRef& pin : pins) {
         const std::size_t root = sets.find(indexOf.at(pin));
         auto [entry, inserted] =
             groupForRoot.try_emplace(root, next.members.size());
         if (inserted) {
             next.members.emplace_back();
+            next.groups.emplace_back();
         }
         const std::size_t group = entry->second;
         next.groupOf.emplace(pin, group);
         next.members[group].push_back(pin);
+        next.pins.push_back({group, &currentPins.at(pin), &histories.at(pin)});
+        auto& seed = next.groups[group].seed;
+        for (const unsigned char ch : pin.device) {
+            seed = (seed ^ ch) * 16777619U;
+        }
+        seed = (seed ^ static_cast<unsigned>(pin.pin)) * 16777619U;
+        if (auto board = boards.find(pin.device); board != boards.end()) {
+            board->second.terminals[static_cast<unsigned>(pin.pin)] =
+                {group, next.pins.back().snapshot};
+            next.boardPins.emplace_back(&board->second, pin.pin);
+        }
+    }
+    for (const auto& [pin, pull] : pulls) {
+        Group& group = next.groups[next.groupOf.at(pin)];
+        const double conductance = 1.0F / kPullResistance;
+        group.pullConductance += conductance;
+        if (pull == Pull::Up) {
+            group.pullRhs += conductance * kSupplyVoltage;
+        }
+    }
+    for (Connection& connection : connections) {
+        if (connection.interboard) {
+            next.links.push_back({&connection, next.groupOf.at(connection.a),
+                                  next.groupOf.at(connection.b), {}, {}});
+        }
     }
 
+    next.edges.resize(next.groups.size());
     for (const auto& [id, resistor] : resistors) {
         (void)id;
         const std::size_t a = next.groupOf.at(resistor.a);
@@ -595,15 +638,28 @@ void Desk::Impl::buildTopology() {
         if (a != b) {
             next.resistors.push_back(
                 {a, b, 1.0 / static_cast<double>(resistor.ohms)});
+            next.edges[a].push_back({b, nullptr});
+            next.edges[b].push_back({a, nullptr});
         }
     }
-    for (const auto& [id, led] : leds) {
+    for (auto& [id, led] : leds) {
+        (void)id;
         const std::size_t a = next.groupOf.at(led.anode);
         const std::size_t b = next.groupOf.at(led.cathode);
         if (a != b && !led.faulted) {
-            next.diodes.push_back({id, a, b});
+            next.diodes.push_back({&led, a, b});
         }
     }
+    for (const DiodeBranch& diode : next.diodes) {
+        next.edges[diode.anode].push_back({diode.cathode, &diode});
+        next.edges[diode.cathode].push_back({diode.anode, &diode});
+    }
+    for (std::size_t i = 0; i < next.groups.size(); ++i) {
+        if (!next.edges[i].empty()) {
+            next.analog.push_back(i);
+        }
+    }
+    localDrivers.resize(next.groups.size());
     topology = std::move(next);
     topologyDirty = false;
 }
@@ -614,301 +670,195 @@ void Desk::Impl::ensureTopology() {
     }
 }
 
-std::vector<float> Desk::Impl::solveVoltages(
-    const std::vector<std::vector<float>>& strongDrivers,
-    const std::vector<std::vector<std::pair<float, float>>>& weakDrivers,
-    const std::vector<bool>& activeDiodes,
-    const std::vector<bool>& conflict,
-    std::vector<bool>& floating) const {
-    const std::size_t groupCount = topology.members.size();
-    std::vector<bool> fixed(groupCount, false);
-    std::vector<double> fixedVoltage(groupCount, 0.0);
-    floating.assign(groupCount, true);
-
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        if (!strongDrivers[group].empty()) {
-            fixed[group] = true;
-            const double sum = std::accumulate(strongDrivers[group].begin(),
-                                               strongDrivers[group].end(), 0.0);
-            fixedVoltage[group] =
-                conflict[group] ? 0.0 : sum / strongDrivers[group].size();
-            floating[group] = false;
-        } else if (!weakDrivers[group].empty()) {
-            floating[group] = false;
+void Topology::propagateSources(bool strongOnly) {
+    // A pull anchors a DC island, but must not become a strong cable driver.
+    pending.clear();
+    for (std::size_t id : analog) {
+        Group& group = groups[id];
+        group.reached = group.fixed || (!strongOnly && group.pullConductance > 0);
+        if (group.reached) {
+            pending.push_back(id);
         }
     }
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        for (const Edge& edge : edges[pending[i]]) {
+            Group& other = groups[edge.other];
+            if (other.reached) {
+                continue;
+            }
+            if (edge.diode && !(strongOnly ? edge.diode->current > 0.0F
+                                          : edge.diode->active)) {
+                continue;
+            }
+            other.reached = true;
+            pending.push_back(edge.other);
+        }
+    }
+}
 
-    std::vector<std::vector<std::size_t>> adjacency(groupCount);
-    const auto connectGroups = [&adjacency](std::size_t a, std::size_t b) {
-        if (a == b) {
+void Topology::solveVoltages(std::uint32_t phase) {
+    propagateSources(false);
+    std::size_t n = 0;
+    for (std::size_t id : analog) {
+        Group& group = groups[id];
+        group.result.floating = !group.reached;
+        if (!group.fixed) {
+            group.row = n++;
+        }
+    }
+    if (n == 0) {
+        return;
+    }
+    matrix.assign(n * n, 0.0);
+    rhs.resize(n);
+    const auto row = [&](std::size_t i) { return matrix.data() + i * n; };
+    for (std::size_t id : analog) {
+        const Group& group = groups[id];
+        if (group.fixed) {
+            continue;
+        }
+        const std::size_t i = group.row;
+        if (group.result.floating) {
+            row(i)[i] = 1.0e-6;
+            rhs[i] = 1.0e-6 * group.noise(phase);
+        } else {
+            row(i)[i] = group.pullConductance;
+            rhs[i] = group.pullRhs;
+        }
+    }
+    const auto stamp = [&](std::size_t a, std::size_t b, double conductance,
+                           double offset) {
+        const Group& from = groups[a];
+        const Group& to = groups[b];
+        if (from.fixed) {
             return;
         }
-        adjacency[a].push_back(b);
-        adjacency[b].push_back(a);
+        const std::size_t i = from.row;
+        row(i)[i] += conductance;
+        if (to.fixed) {
+            rhs[i] += conductance * to.fixedVoltage;
+        } else {
+            row(i)[to.row] -= conductance;
+        }
+        rhs[i] += conductance * offset;
     };
-    for (const Branch& resistor : topology.resistors) {
-        connectGroups(resistor.a, resistor.b);
+    for (const Branch& resistor : resistors) {
+        stamp(resistor.a, resistor.b, resistor.conductance, 0.0);
+        stamp(resistor.b, resistor.a, resistor.conductance, 0.0);
     }
-    for (std::size_t i = 0; i < topology.diodes.size(); ++i) {
-        if (activeDiodes[i]) {
-            connectGroups(topology.diodes[i].anode,
-                          topology.diodes[i].cathode);
-        }
-    }
-    std::deque<std::size_t> reachable;
-    std::vector<bool> hasSource = fixed;
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        if (!weakDrivers[group].empty()) {
-            hasSource[group] = true;
-        }
-        if (hasSource[group]) {
-            reachable.push_back(group);
-        }
-    }
-    while (!reachable.empty()) {
-        const std::size_t group = reachable.front();
-        reachable.pop_front();
-        for (const std::size_t next : adjacency[group]) {
-            if (!hasSource[next]) {
-                hasSource[next] = true;
-                reachable.push_back(next);
-            }
-        }
-    }
-    floating = hasSource;
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        floating[group] = !hasSource[group];
-    }
-
-    std::vector<std::size_t> unknownIndex(groupCount, groupCount);
-    std::vector<std::size_t> unknownGroups;
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        if (!fixed[group]) {
-            unknownIndex[group] = unknownGroups.size();
-            unknownGroups.push_back(group);
-        }
-    }
-    const std::size_t unknownCount = unknownGroups.size();
-    std::vector<std::vector<double>> matrix(
-        unknownCount, std::vector<double>(unknownCount, 0.0));
-    std::vector<double> rhs(unknownCount, 0.0);
-
-    const auto addConductance = [&](std::size_t a, std::size_t b,
-                                    double conductance, double offset) {
-        if (a == b || conductance <= 0.0) {
-            return;
-        }
-        const bool aFixed = fixed[a];
-        const bool bFixed = fixed[b];
-        if (!aFixed) {
-            const std::size_t ia = unknownIndex[a];
-            matrix[ia][ia] += conductance;
-            if (!bFixed) {
-                matrix[ia][unknownIndex[b]] -= conductance;
-            } else {
-                rhs[ia] += conductance * fixedVoltage[b];
-            }
-            rhs[ia] += conductance * offset;
-        }
-        if (!bFixed) {
-            const std::size_t ib = unknownIndex[b];
-            matrix[ib][ib] += conductance;
-            if (!aFixed) {
-                matrix[ib][unknownIndex[a]] -= conductance;
-            } else {
-                rhs[ib] += conductance * fixedVoltage[a];
-            }
-            rhs[ib] -= conductance * offset;
-        }
-    };
-    const auto addPull = [&](std::size_t group, double voltage,
-                             double conductance) {
-        if (!fixed[group]) {
-            const std::size_t index = unknownIndex[group];
-            matrix[index][index] += conductance;
-            rhs[index] += conductance * voltage;
-        }
-    };
-
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        for (const auto& [voltage, conductance] : weakDrivers[group]) {
-            addPull(group, voltage, conductance);
-        }
-        if (floating[group]) {
-            const auto& members = topology.members[group];
-            std::uint32_t seed = 2166136261U;
-            for (const PinRef& pin : members) {
-                for (const unsigned char ch : pin.device) {
-                    seed = (seed ^ ch) * 16777619U;
-                }
-                seed = (seed ^ static_cast<unsigned>(pin.pin)) * 16777619U;
-            }
-            const auto phase = static_cast<int>(
-                (seed + static_cast<std::uint32_t>(elapsedSamples * 13U)) % 9U);
-            const double noise =
-                static_cast<double>(kLogicThreshold) +
-                static_cast<double>(phase - 4) * 0.01;
-            addPull(group, noise, 1.0e-6);
-        }
-    }
-    for (const Branch& resistor : topology.resistors) {
-        addConductance(resistor.a, resistor.b, resistor.conductance, 0.0);
-    }
-    for (std::size_t i = 0; i < topology.diodes.size(); ++i) {
-        if (activeDiodes[i]) {
-            const Led& led = leds.at(topology.diodes[i].id);
-            addConductance(topology.diodes[i].anode,
-                           topology.diodes[i].cathode,
-                           1.0 / kLedInternalResistance,
-                           led.forwardVoltage);
+    for (const DiodeBranch& diode : diodes) {
+        if (diode.active) {
+            const double conductance = 1.0 / kLedInternalResistance;
+            stamp(diode.anode, diode.cathode, conductance, diode.led->forwardVoltage);
+            stamp(diode.cathode, diode.anode, conductance, -diode.led->forwardVoltage);
         }
     }
 
-    for (std::size_t pivot = 0; pivot < unknownCount; ++pivot) {
+    // Preserve the original group and pivot order after dropping isolated rows.
+    for (std::size_t pivot = 0; pivot < n; ++pivot) {
         std::size_t best = pivot;
-        for (std::size_t row = pivot + 1; row < unknownCount; ++row) {
-            if (std::abs(matrix[row][pivot]) >
-                std::abs(matrix[best][pivot])) {
-                best = row;
+        for (std::size_t i = pivot + 1; i < n; ++i) {
+            if (std::abs(row(i)[pivot]) > std::abs(row(best)[pivot])) {
+                best = i;
             }
         }
-        if (std::abs(matrix[best][pivot]) < 1.0e-18) {
+        if (std::abs(row(best)[pivot]) < 1.0e-18) {
             continue;
         }
         if (best != pivot) {
-            std::swap(matrix[best], matrix[pivot]);
+            std::swap_ranges(row(best), row(best) + n, row(pivot));
             std::swap(rhs[best], rhs[pivot]);
         }
-        const double divisor = matrix[pivot][pivot];
-        for (std::size_t col = pivot; col < unknownCount; ++col) {
-            matrix[pivot][col] /= divisor;
+        const double divisor = row(pivot)[pivot];
+        for (std::size_t col = pivot; col < n; ++col) {
+            row(pivot)[col] /= divisor;
         }
         rhs[pivot] /= divisor;
-        for (std::size_t row = 0; row < unknownCount; ++row) {
-            if (row == pivot) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const double factor = row(i)[pivot];
+            if (i == pivot || factor == 0.0) {
                 continue;
             }
-            const double factor = matrix[row][pivot];
-            if (factor == 0.0) {
-                continue;
+            for (std::size_t col = pivot; col < n; ++col) {
+                row(i)[col] -= factor * row(pivot)[col];
             }
-            for (std::size_t col = pivot; col < unknownCount; ++col) {
-                matrix[row][col] -= factor * matrix[pivot][col];
-            }
-            rhs[row] -= factor * rhs[pivot];
+            rhs[i] -= factor * rhs[pivot];
         }
     }
-
-    std::vector<float> voltage(groupCount, 0.0F);
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        if (fixed[group]) {
-            voltage[group] = static_cast<float>(fixedVoltage[group]);
-        } else {
-            const double value = unknownIndex[group] < rhs.size()
-                                     ? rhs[unknownIndex[group]]
-                                     : kLogicThreshold;
-            voltage[group] = clampVoltage(static_cast<float>(value));
+    for (std::size_t id : analog) {
+        Group& group = groups[id];
+        if (!group.fixed) {
+            group.result.voltage = clampVoltage(static_cast<float>(rhs[group.row]));
         }
     }
-    return voltage;
 }
 
-std::vector<float> Desk::Impl::resolveSample(
-    const std::map<PinRef, std::vector<float>, PinRefLess>& drivers,
-    std::map<PinRef, PinSnapshot, PinRefLess>& resolved,
-    std::vector<float>& diodeCurrents) {
-    ensureTopology();
-    const std::size_t groupCount = topology.members.size();
-    std::vector<std::vector<float>> strong(groupCount);
-    std::vector<std::vector<std::pair<float, float>>> weak(groupCount);
-    std::vector<bool> conflict(groupCount, false);
-
-    for (const auto& [pin, values] : drivers) {
-        const auto groupEntry = topology.groupOf.find(pin);
-        if (groupEntry == topology.groupOf.end()) {
-            continue;
-        }
-        for (float voltage : values) {
-            strong[groupEntry->second].push_back(clampVoltage(voltage));
+bool Topology::resolveSample(const std::vector<Drivers>& drivers,
+                             std::uint32_t phase) {
+    bool conflict = false;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        Group& group = groups[i];
+        const Drivers& drive = drivers[i];
+        group.fixed = drive.count != 0;
+        group.reached = group.fixed;
+        group.result.fault.reset();
+        if (group.fixed) {
+            if (drive.maximum - drive.minimum > 0.01F) {
+                group.result.fault = NetFault::ShortCircuit;
+                conflict = true;
+                group.fixedVoltage = 0.0;
+            } else {
+                group.fixedVoltage = drive.sum / drive.count;
+            }
+            group.result.voltage = static_cast<float>(group.fixedVoltage);
+            group.result.floating = false;
+        } else if (edges[i].empty()) {
+            group.result.floating = group.pullConductance == 0.0;
+            const double voltage = group.result.floating
+                                       ? group.noise(phase)
+                                       : group.pullRhs / group.pullConductance;
+            group.result.voltage = clampVoltage(static_cast<float>(voltage));
         }
     }
-    for (const auto& [pin, pull] : pulls) {
-        const auto groupEntry = topology.groupOf.find(pin);
-        if (groupEntry == topology.groupOf.end() ||
-            pull == Pull::None) {
-            continue;
-        }
-        const float voltage = pull == Pull::Up ? kSupplyVoltage : 0.0F;
-        weak[groupEntry->second].push_back(
-            {voltage, 1.0F / kPullResistance});
-    }
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        if (strong[group].size() > 1) {
-            const auto [minimum, maximum] =
-                std::minmax_element(strong[group].begin(), strong[group].end());
-            conflict[group] = *maximum - *minimum > 0.01F;
-        }
+    if (analog.empty()) {
+        return conflict;
     }
 
-    std::vector<bool> activeDiodes(topology.diodes.size(), false);
-    std::vector<bool> floating;
-    std::vector<float> groupVoltages;
-    for (std::size_t iteration = 0; iteration <= topology.diodes.size() + 1;
-         ++iteration) {
-        groupVoltages = solveVoltages(strong, weak, activeDiodes, conflict,
-                                      floating);
+    for (DiodeBranch& diode : diodes) {
+        diode.active = false;
+    }
+    const auto drop = [&](const DiodeBranch& diode) {
+        return groups[diode.anode].result.voltage - groups[diode.cathode].result.voltage;
+    };
+    solveVoltages(phase);
+    for (std::size_t iteration = 0; iteration <= diodes.size() + 1; ++iteration) {
         bool changed = false;
-        for (std::size_t i = 0; i < topology.diodes.size(); ++i) {
-            const DiodeBranch& diode = topology.diodes[i];
-            const Led& led = leds.at(diode.id);
-            const bool shouldConduct =
-                groupVoltages[diode.anode] - groupVoltages[diode.cathode] >
-                led.forwardVoltage + 1.0e-5F;
-            if (shouldConduct != activeDiodes[i]) {
-                activeDiodes[i] = shouldConduct;
+        for (DiodeBranch& diode : diodes) {
+            const bool conduct = drop(diode) > diode.led->forwardVoltage + 1.0e-5F;
+            if (conduct != diode.active) {
+                diode.active = conduct;
                 changed = true;
             }
         }
         if (!changed) {
             break;
         }
+        solveVoltages(phase);
     }
-
-    groupVoltages = solveVoltages(strong, weak, activeDiodes, conflict,
-                                  floating);
-    diodeCurrents.assign(topology.diodes.size(), 0.0F);
-    for (std::size_t i = 0; i < topology.diodes.size(); ++i) {
-        if (!activeDiodes[i]) {
-            continue;
-        }
-        const DiodeBranch& diode = topology.diodes[i];
-        const Led& led = leds.at(diode.id);
-        const float current =
-            (groupVoltages[diode.anode] - groupVoltages[diode.cathode] -
-             led.forwardVoltage) /
-            kLedInternalResistance;
-        diodeCurrents[i] = std::max(0.0F, current);
+    for (DiodeBranch& diode : diodes) {
+        diode.current = diode.active
+            ? std::max(0.0F, (drop(diode) - diode.led->forwardVoltage) /
+                                  kLedInternalResistance)
+            : 0.0F;
     }
-
-    for (std::size_t group = 0; group < groupCount; ++group) {
-        const std::optional<NetFault> fault =
-            conflict[group] ? std::optional<NetFault>(NetFault::ShortCircuit)
-                            : std::nullopt;
-        for (const PinRef& pin : topology.members[group]) {
-            resolved[pin] = {groupVoltages[group], floating[group], fault};
-        }
-    }
-    return groupVoltages;
+    return conflict;
 }
 
 std::uint32_t Desk::Impl::readInputs(const Board& board) const {
     std::uint32_t result = 0;
     const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
     for (unsigned bit = 0; bit < gpioCount; ++bit) {
-        const PinRef pin{board.id, static_cast<Pin>(bit)};
-        const auto entry = currentPins.find(pin);
-        if (entry != currentPins.end() &&
-            entry->second.voltage >= kLogicThreshold) {
+        if (board.snapshot(static_cast<Pin>(bit)).voltage >= kLogicThreshold) {
             result |= (1U << bit);
         }
     }
@@ -937,7 +887,7 @@ bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
         return true;
     }
     if (addr == BITLING_GPIO_INPUT) {
-        value = readInputs(board) & 0xffffU;
+        value = board.gpioInput & 0xffffU;
         return true;
     }
     if (addr == BITLING_GPIO_DIRECTION_HIGH ||
@@ -950,7 +900,7 @@ bool Desk::Impl::read(std::uint32_t addr, std::uint32_t& value) {
         } else if (addr == BITLING_GPIO_OUTPUT_HIGH) {
             value = board.gpioOutput >> 16;
         } else {
-            value = readInputs(board) >> 16;
+            value = board.gpioInput >> 16;
         }
         return true;
     }
@@ -1257,97 +1207,134 @@ void Desk::Impl::commitSpiBursts() {
     }
 }
 
-void Desk::Impl::tripLedFaults(const std::vector<float>& diodeCurrents) {
-    bool changed = false;
-    for (std::size_t i = 0; i < topology.diodes.size(); ++i) {
-        Led& led = leds.at(topology.diodes[i].id);
-        const float currentMa = diodeCurrents[i] * 1000.0F;
+void Desk::Impl::tripLedFaults() {
+    for (const DiodeBranch& diode : topology.diodes) {
+        Led& led = *diode.led;
+        const float currentMa = diode.current * 1000.0F;
         led.peakCurrentMa = std::max(led.peakCurrentMa, currentMa);
         if (currentMa > led.maxCurrentMa && !led.faulted) {
             led.faulted = true;
             led.smokeEvents = 1;
             led.currentMa = 0.0F;
             led.brightness = 0.0F;
-            changed = true;
+            topologyDirty = true;
         }
-    }
-    if (changed) {
-        topologyDirty = true;
     }
 }
 
 void Desk::Impl::latchElectricalFaults() {
-    for (auto& [id, board] : boards) {
-        if (board.electricalFault) {
+    // Preserve the original allPins order for the first fault on each board.
+    for (const auto& [board, pin] : topology.boardPins) {
+        if (board->electricalFault || !board->snapshot(pin).fault) {
             continue;
         }
-        const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
-        std::vector<PinRef> pins;
-        pins.reserve(gpioCount + 20U);
-        for (unsigned pin = 0; pin < gpioCount; ++pin) {
-            pins.push_back({id, static_cast<Pin>(pin)});
-        }
-        for (Pin pin : {Pin::Uart0Tx, Pin::Uart0Rx, Pin::Spi0Sck,
-                        Pin::Spi0Mosi, Pin::Spi0Cs, Pin::Adc0, Pin::Adc1,
-                        Pin::Dac0, Pin::Gnd, Pin::Vcc}) {
-            pins.push_back({id, pin});
-        }
-        if (board.chip == Chip::DSP1) {
-            for (Pin pin : {Pin::Adc2, Pin::Adc3, Pin::Dac1, Pin::Dac2,
-                            Pin::Dac3}) {
-                pins.push_back({id, pin});
-            }
-        }
-        for (const PinRef& pin : pins) {
-            const auto resolved = currentPins.find(pin);
-            if (resolved == currentPins.end() || !resolved->second.fault) {
-                continue;
-            }
-            board.electricalFault = NetFault::ShortCircuit;
-            board.powered = false;
-            diagnosticEvents.push_back(
-                {elapsedSamples, id, pin, NetFault::ShortCircuit});
-            const auto group = topology.groupOf.find(pin);
-            if (group != topology.groupOf.end()) {
-                for (const PinRef& member : topology.members[group->second]) {
-                    latchedPinFaults[member] = NetFault::ShortCircuit;
-                }
-            }
-            break;
-        }
-    }
-    for (const auto& [pin, fault] : latchedPinFaults) {
-        const auto found = currentPins.find(pin);
-        if (found != currentPins.end()) {
-            found->second.fault = fault;
+        board->electricalFault = NetFault::ShortCircuit;
+        board->powered = false;
+        diagnosticEvents.push_back({elapsedSamples, board->id, {board->id, pin},
+                                    NetFault::ShortCircuit});
+        for (const PinRef& member : topology.members[board->group(pin)]) {
+            latchedPinFaults.push_back(&currentPins.at(member));
         }
     }
 }
 
+void Desk::Impl::driveSample(Board& board, std::size_t sample) {
+    if (!board.powered) {
+        return;
+    }
+    while (board.gpioCursor < board.gpioEvents.size() &&
+           board.gpioEvents[board.gpioCursor].sample <= sample) {
+        board.sampleGpio = board.gpioEvents[board.gpioCursor++];
+    }
+    const auto drive = [&](Pin pin, float voltage) {
+        localDrivers[board.group(pin)].add(voltage);
+    };
+    drive(Pin::Gnd, 0.0F);
+    drive(Pin::Vcc, kSupplyVoltage);
+    const unsigned gpioCount = board.chip == Chip::M0 ? 16U : 32U;
+    for (unsigned bit = 0; bit < gpioCount; ++bit) {
+        if (board.sampleGpio.direction & (1U << bit)) {
+            drive(static_cast<Pin>(bit), board.sampleGpio.output & (1U << bit)
+                                            ? kSupplyVoltage : 0.0F);
+        }
+    }
+    float txVoltage = kSupplyVoltage;
+    runUartSample(board, sample, board.uartCursor, txVoltage);
+    drive(Pin::Uart0Tx, txVoltage);
+
+    const bool activity = !board.spiActivity.empty();
+    const bool selected = board.spiSelected ||
+                          (activity && sample + 1 < kSamplesPerQuantum);
+    drive(Pin::Spi0Cs, selected ? 0.0F : kSupplyVoltage);
+    drive(Pin::Spi0Sck, activity && (sample & 1U) ? kSupplyVoltage : 0.0F);
+    bool mosiHigh = false;
+    if (activity) {
+        const std::size_t index = (sample / 8) % board.spiActivity.size();
+        mosiHigh = ((board.spiActivity[index] >> (7U - sample % 8)) & 1U) != 0;
+    }
+    drive(Pin::Spi0Mosi, mosiHigh ? kSupplyVoltage : 0.0F);
+    for (unsigned channel = 0; channel < dacChannelCount(board.chip); ++channel) {
+        auto& fifo = board.dacFifos[channel];
+        if (!fifo.empty()) {
+            board.dacVoltages[channel] = static_cast<float>(fifo.front()) *
+                                         (kSupplyVoltage / 4095.0F);
+            fifo.pop_front();
+        }
+        localDrivers[board.group(Pin::Dac0, channel)].add(board.dacVoltages[channel]);
+    }
+}
+
+bool Desk::Impl::resolveNetwork(std::size_t sample) {
+    const auto phase = static_cast<std::uint32_t>(elapsedSamples * 13U);
+    bool conflict = topology.resolveSample(localDrivers, phase);
+    if (topology.links.empty()) {
+        return conflict;
+    }
+    // Capture the locally driven values before injecting last quantum's
+    // signals, so an incoming jumper cannot echo back as a new source.
+    topology.propagateSources(true);
+    const auto local = [&](std::size_t id) {
+        const Group& group = topology.groups[id];
+        return DelayedValue{group.reached && !group.result.floating,
+                            group.result.voltage};
+    };
+    topology.networkDrivers = localDrivers;
+    bool incoming = false;
+    for (DelayedLink& link : topology.links) {
+        link.localA = local(link.a);
+        link.localB = local(link.b);
+        const DelayedValue fromA = link.connection->aToB[sample];
+        const DelayedValue fromB = link.connection->bToA[sample];
+        if (fromA.active) {
+            topology.networkDrivers[link.b].add(fromA.voltage);
+            incoming = true;
+        }
+        if (fromB.active) {
+            topology.networkDrivers[link.a].add(fromB.voltage);
+            incoming = true;
+        }
+    }
+    if (incoming) {
+        conflict = topology.resolveSample(topology.networkDrivers, phase);
+    }
+    return conflict;
+}
+
 void Desk::Impl::runQuantum() {
     ensureTopology();
-    for (Connection& connection : connections) {
-        if (!connection.interboard) {
-            continue;
-        }
-        const auto uartIdleHigh = [this](const PinRef& endpoint) {
-            const auto group = topology.groupOf.find(endpoint);
-            if (group == topology.groupOf.end()) {
-                return false;
-            }
-            for (const PinRef& member : topology.members[group->second]) {
-                if (member.pin == Pin::Uart0Tx &&
-                    boards.contains(member.device)) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (!connection.aToBPrimed && uartIdleHigh(connection.a)) {
+    const auto uartIdleHigh = [this](std::size_t group) {
+        const auto& members = topology.members[group];
+        return std::any_of(members.begin(), members.end(), [](const PinRef& pin) {
+            return pin.pin == Pin::Uart0Tx;
+        });
+    };
+    for (DelayedLink& link : topology.links) {
+        Connection& connection = *link.connection;
+        if (!connection.aToBPrimed && uartIdleHigh(link.a)) {
             connection.aToB.fill({true, kSupplyVoltage});
             connection.aToBPrimed = true;
         }
-        if (!connection.bToAPrimed && uartIdleHigh(connection.b)) {
+        if (!connection.bToAPrimed && uartIdleHigh(link.b)) {
             connection.bToA.fill({true, kSupplyVoltage});
             connection.bToAPrimed = true;
         }
@@ -1358,11 +1345,14 @@ void Desk::Impl::runQuantum() {
         board.uartEvents.clear();
         board.spiActivity.clear();
         board.spiCommits.clear();
-        board.gpioDirectionAtStart = board.gpioDirection;
-        board.gpioOutputAtStart = board.gpioOutput;
+        board.sampleGpio = {0, board.gpioDirection, board.gpioOutput};
+        board.gpioCursor = 0;
+        board.uartCursor = 0;
         if (!board.powered) {
             continue;
         }
+        // GPIO reads during the compute phase all see the previous sample.
+        board.gpioInput = readInputs(board);
         const std::uint64_t requested =
             static_cast<std::uint64_t>(clockHz(board.chip)) *
                 kSamplesPerQuantum +
@@ -1377,194 +1367,74 @@ void Desk::Impl::runQuantum() {
         activeBoard = nullptr;
     }
 
-    std::map<std::string, std::uint32_t, std::less<>> gpioDirection;
-    std::map<std::string, std::uint32_t, std::less<>> gpioOutput;
-    std::map<std::string, std::size_t, std::less<>> gpioEventCursor;
-    std::map<std::string, std::size_t, std::less<>> uartEventCursor;
-    for (auto& [id, board] : boards) {
-        gpioDirection[id] = board.gpioDirectionAtStart;
-        gpioOutput[id] = board.gpioOutputAtStart;
-        gpioEventCursor[id] = 0;
-        uartEventCursor[id] = 0;
-    }
-
     for (std::size_t sample = 0; sample < kSamplesPerQuantum; ++sample) {
-        std::map<PinRef, std::vector<float>, PinRefLess> drivers;
-        const auto drive = [&drivers](const PinRef& pin, float voltage) {
-            drivers[pin].push_back(voltage);
-        };
+        std::fill(localDrivers.begin(), localDrivers.end(), Drivers{});
         for (auto& [id, board] : boards) {
-            std::size_t& gpioCursor = gpioEventCursor[id];
-            while (gpioCursor < board.gpioEvents.size() &&
-                   board.gpioEvents[gpioCursor].sample <= sample) {
-                const GpioEvent& event = board.gpioEvents[gpioCursor++];
-                gpioDirection[id] = event.direction;
-                gpioOutput[id] = event.output;
-            }
-            if (board.powered) {
-                drive({id, Pin::Gnd}, 0.0F);
-                drive({id, Pin::Vcc}, kSupplyVoltage);
-                const unsigned gpioCount =
-                    board.chip == Chip::M0 ? 16U : 32U;
-                for (unsigned bit = 0; bit < gpioCount; ++bit) {
-                    if (((gpioDirection[id] >> bit) & 1U) != 0U) {
-                        const float voltage =
-                            ((gpioOutput[id] >> bit) & 1U) != 0U
-                                ? kSupplyVoltage
-                                : 0.0F;
-                        drive({id, static_cast<Pin>(bit)}, voltage);
-                    }
-                }
-                float txVoltage = kSupplyVoltage;
-                std::size_t& uartCursor = uartEventCursor[id];
-                runUartSample(board, sample, uartCursor, txVoltage);
-                drive({id, Pin::Uart0Tx}, txVoltage);
-
-                const bool activity = !board.spiActivity.empty();
-                if (activity) {
-                    const std::size_t bit = sample % 8;
-                    const std::size_t byteIndex =
-                        (sample / 8) % board.spiActivity.size();
-                    const bool mosiHigh =
-                        ((board.spiActivity[byteIndex] >> (7U - bit)) & 1U) !=
-                        0U;
-                    const bool releasedAtQuantumEnd =
-                        !board.spiSelected &&
-                        sample + 1 == kSamplesPerQuantum;
-                    drive({id, Pin::Spi0Cs},
-                          releasedAtQuantumEnd ? kSupplyVoltage : 0.0F);
-                    drive({id, Pin::Spi0Sck},
-                          (sample & 1U) != 0U ? kSupplyVoltage : 0.0F);
-                    drive({id, Pin::Spi0Mosi},
-                          mosiHigh ? kSupplyVoltage : 0.0F);
-                } else {
-                    drive({id, Pin::Spi0Cs},
-                          board.spiSelected ? 0.0F : kSupplyVoltage);
-                    drive({id, Pin::Spi0Sck}, 0.0F);
-                    drive({id, Pin::Spi0Mosi}, 0.0F);
-                }
-                for (unsigned channel = 0;
-                     channel < dacChannelCount(board.chip); ++channel) {
-                    auto& fifo = board.dacFifos[channel];
-                    if (!fifo.empty()) {
-                        board.dacVoltages[channel] =
-                            static_cast<float>(fifo.front()) *
-                            (kSupplyVoltage / 4095.0F);
-                        fifo.pop_front();
-                    }
-                    const auto pin =
-                        static_cast<Pin>(static_cast<unsigned>(Pin::Dac0) +
-                                         channel);
-                    drive({id, pin}, board.dacVoltages[channel]);
-                }
-            }
+            (void)id;
+            driveSample(board, sample);
         }
 
-        std::map<PinRef, PinSnapshot, PinRefLess> localPins;
-        std::vector<float> localDiodeCurrents;
-        std::vector<float> diodeCurrents;
-        std::vector<bool> localStrongReach;
-        std::map<PinRef, std::vector<float>, PinRefLess> networkDrivers;
-        for (std::size_t retry = 0; retry <= leds.size(); ++retry) {
-            (void)resolveSample(drivers, localPins, localDiodeCurrents);
-            localStrongReach =
-                stronglyPoweredGroups(topology, drivers, localDiodeCurrents);
-            networkDrivers = drivers;
-            for (const Connection& connection : connections) {
-                if (!connection.interboard) {
-                    continue;
-                }
-                const DelayedValue fromA = connection.aToB[sample];
-                const DelayedValue fromB = connection.bToA[sample];
-                if (fromA.active) {
-                    networkDrivers[connection.b].push_back(fromA.voltage);
-                }
-                if (fromB.active) {
-                    networkDrivers[connection.a].push_back(fromB.voltage);
-                }
-            }
-            (void)resolveSample(networkDrivers, currentPins, diodeCurrents);
-            tripLedFaults(diodeCurrents);
+        bool conflict;
+        for (;;) {
+            conflict = resolveNetwork(sample);
+            tripLedFaults();
             if (!topologyDirty) {
                 break;
             }
+            // Each trip permanently opens at least one diode. Ideal-wire
+            // groups and their drive indices are unchanged on this retry.
             ensureTopology();
         }
-        for (std::size_t i = 0; i < topology.diodes.size(); ++i) {
-            Led& led = leds.at(topology.diodes[i].id);
-            led.currentMa = diodeCurrents[i] * 1000.0F;
+        for (const DiodeBranch& diode : topology.diodes) {
+            Led& led = *diode.led;
+            led.currentMa = diode.current * 1000.0F;
             led.brightness =
                 std::clamp(led.currentMa / led.maxCurrentMa, 0.0F, 1.0F);
             if (led.currentMa > 0.05F) {
                 ++led.litSamples;
             }
         }
-        latchElectricalFaults();
-        for (auto& [id, board] : boards) {
-            sampleUartRx(board, currentPins.at({id, Pin::Uart0Rx}).voltage);
+        for (const PinBinding& pin : topology.pins) {
+            const PinSnapshot& result = topology.groups[pin.group].result;
+            *pin.snapshot = result;
+            pin.history->push(result.voltage);
         }
-
-        for (const auto& [id, board] : boards) {
-            (void)board;
-            const PinRef sck{id, Pin::Spi0Sck};
-            const PinRef mosi{id, Pin::Spi0Mosi};
-            const PinRef cs{id, Pin::Spi0Cs};
-            const auto faulted = [this](const PinRef& pin) {
-                const auto found = currentPins.find(pin);
-                return found != currentPins.end() && found->second.fault.has_value();
+        if (conflict) {
+            latchElectricalFaults();
+        }
+        for (PinSnapshot* pin : latchedPinFaults) {
+            pin->fault = NetFault::ShortCircuit;
+        }
+        for (auto& [id, board] : boards) {
+            (void)id;
+            const bool badData = board.snapshot(Pin::Spi0Sck).fault ||
+                                 board.snapshot(Pin::Spi0Mosi).fault;
+            if (board.snapshot(Pin::Spi0Cs).fault ||
+                (badData && (board.spiSelected || !board.spiActivity.empty()))) {
+                board.spiTransactionFaulted = true;
+                for (SpiCommit& commit : board.spiCommits) {
+                    commit.faulted = true;
+                }
+            }
+            const auto voltage = [&](Pin pin, unsigned channel = 0) {
+                return topology.groups[board.group(pin, channel)].result.voltage;
             };
-            if (faulted(sck) || faulted(mosi) || faulted(cs)) {
-                Board& current = boards.at(id);
-                const bool csFaulted = faulted(cs);
-                if (current.spiSelected || !current.spiActivity.empty() ||
-                    csFaulted) {
-                    current.spiTransactionFaulted = true;
-                    for (SpiCommit& commit : current.spiCommits) {
-                        commit.faulted = true;
-                    }
-                }
-            }
-        }
-
-        for (const auto& pin : allPins()) {
-            const auto current = currentPins.find(pin);
-            const float voltage =
-                current == currentPins.end() ? 0.0F : current->second.voltage;
-            histories[pin].push(voltage);
-        }
-
-        for (auto& [id, board] : boards) {
-            for (unsigned channel = 0;
-                 channel < adcChannelCount(board.chip); ++channel) {
-                const auto pin =
-                    static_cast<Pin>(static_cast<unsigned>(Pin::Adc0) +
-                                     channel);
-                const float voltage = currentPins.at({id, pin}).voltage;
-                adcHistories[id][channel].push(voltage);
-                if (board.powered) {
-                    auto& fifo = board.adcFifos[channel];
-                    if (fifo.size() >= kAdcFifoCapacity) {
-                        fifo.pop_front();
-                    }
-                    fifo.push_back(toAdc(voltage));
-                }
-            }
-        }
-
-        for (Connection& connection : connections) {
-            if (!connection.interboard) {
+            sampleUartRx(board, voltage(Pin::Uart0Rx));
+            if (!board.powered) {
                 continue;
             }
-            const std::size_t groupA = topology.groupOf.at(connection.a);
-            const std::size_t groupB = topology.groupOf.at(connection.b);
-            const PinSnapshot localA = localPins.at(connection.a);
-            const PinSnapshot localB = localPins.at(connection.b);
-            connection.aToB[sample] = {
-                localStrongReach[groupA] && !localA.floating, localA.voltage};
-            connection.bToA[sample] = {
-                localStrongReach[groupB] && !localB.floating, localB.voltage};
+            for (unsigned channel = 0; channel < adcChannelCount(board.chip); ++channel) {
+                auto& fifo = board.adcFifos[channel];
+                if (fifo.size() >= kAdcFifoCapacity) {
+                    fifo.pop_front();
+                }
+                fifo.push_back(toAdc(voltage(Pin::Adc0, channel)));
+            }
         }
-
+        for (const DelayedLink& link : topology.links) {
+            link.connection->aToB[sample] = link.localA;
+            link.connection->bToA[sample] = link.localB;
+        }
         ++elapsedSamples;
     }
 
@@ -1592,7 +1462,6 @@ std::string Desk::addBoard(std::string id, Chip chip) {
             impl_->ensureHistory(pin);
         }
     }
-    impl_->adcHistories.try_emplace(result);
     impl_->topologyDirty = true;
     return entry->first;
 }
@@ -1841,6 +1710,7 @@ void Desk::setPull(const PinRef& pin, Pull pull) {
     } else {
         impl_->pulls[pin] = pull;
     }
+    impl_->topologyDirty = true;
 }
 
 void Desk::step(std::uint32_t quanta) {
@@ -1945,7 +1815,8 @@ std::vector<float> Desk::adcSamples(std::string_view boardId,
     if (channel >= adcChannelCount(board->second.chip)) {
         throw std::out_of_range("ADC channel is not present on board");
     }
-    return impl_->adcHistories.at(board->first)[channel].tail(maxSamples);
+    const auto pin = static_cast<Pin>(static_cast<unsigned>(Pin::Adc0) + channel);
+    return pinSamples({board->first, pin}, maxSamples);
 }
 
 } // namespace bitling
