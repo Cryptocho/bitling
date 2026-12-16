@@ -1,0 +1,8 @@
+/build/
+/.venv/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/Testing/
+*.o
+*.elf
