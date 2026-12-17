@@ -186,14 +186,26 @@ if(BUILD_TESTING)
 endif()
 
 option(BITLING_BUILD_WORKBENCH "Build the optional Wyrm workbench" OFF)
-set(BITLING_WYRM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../wyrm" CACHE PATH
-    "Path to the Wyrm checkout")
+set(BITLING_WYRM_DIR "" CACHE PATH
+    "Optional path to a local Wyrm checkout (otherwise fetched)")
 
 if(BITLING_BUILD_WORKBENCH)
     set(WYRM_MODULES "platform;render2d;render3d;assets;ui;imgui;audio")
     set(BITLING_COMPONENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/components")
-    add_subdirectory("${BITLING_WYRM_DIR}"
-                     "${CMAKE_CURRENT_BINARY_DIR}/wyrm"
-                     EXCLUDE_FROM_ALL)
+    if(BITLING_WYRM_DIR)
+        add_subdirectory("${BITLING_WYRM_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/wyrm"
+                         EXCLUDE_FROM_ALL)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(bitling_wyrm
+            URL "https://codeload.github.com/Cryptocho/wyrm/tar.gz/2f53431951dca82d85e24bd1658fd659f7959c0c"
+            URL_HASH SHA256=069828dbb18c3ecffedae7cb5cbd6ca7c8d6b0d9035a9ba0034e9728288ac1c1
+            TLS_VERIFY ON
+        )
+        FetchContent_MakeAvailable(bitling_wyrm)
+        set_property(DIRECTORY "${bitling_wyrm_SOURCE_DIR}"
+                     PROPERTY EXCLUDE_FROM_ALL TRUE)
+    endif()
     add_subdirectory(src/workbench)
 endif()
